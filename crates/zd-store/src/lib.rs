@@ -92,6 +92,13 @@ fn acquire(path: &Path, create: bool, write: bool) -> Result<File> {
         use std::os::windows::fs::OpenOptionsExt;
         options.share_mode(3);
     }
+    #[cfg(windows)]
+    let file = if create {
+        zd_platform::create_container(path)?
+    } else {
+        options.open(path)?
+    };
+    #[cfg(not(windows))]
     let file = options.open(path)?;
     #[cfg(windows)]
     zd_platform::lock(&file).map_err(|_| StoreError::Busy)?;
@@ -392,6 +399,23 @@ impl Store {
         store.check(false)?;
         Ok(store)
     }
+    /// Upgrade only the owner mismatch produced by older elevated Windows builds.
+    #[cfg(windows)]
+    pub fn prepare_backing(path: &Path, expected: Option<&str>) -> anyhow::Result<PathBuf> {
+        let (path, elevated) = zd_platform::mount_candidate(path)?;
+        if elevated {
+            zd_platform::repair_elevated_owner(&path, |file| {
+                let store = Self::from_locked_file(&path, file, Some(&zd_platform::owner()?))?;
+                anyhow::ensure!(
+                    expected.is_none_or(|id| id == store.volume.uuid.to_string()),
+                    "Volume changed. Owner correction cancelled."
+                );
+                Ok(())
+            })?;
+        }
+        zd_platform::backing(&path, false)
+    }
+
     #[cfg(windows)]
     pub fn delete(path: &Path, expected: Uuid) -> anyhow::Result<()> {
         let file = zd_platform::open_for_removal(path)?;

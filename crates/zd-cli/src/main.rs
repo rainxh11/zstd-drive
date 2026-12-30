@@ -74,6 +74,12 @@ enum Cmd {
         #[arg(long)]
         uuid: uuid::Uuid,
     },
+    /// Correct the Windows owner of a private container created by an elevated build.
+    RepairOwner {
+        path: PathBuf,
+        #[arg(long)]
+        uuid: uuid::Uuid,
+    },
     /// Pack live data and reclaim holes in a clean, unmounted volume.
     Shrink {
         path: PathBuf,
@@ -189,8 +195,16 @@ fn online(cmd: Cmd) -> Result<()> {
     use zd_platform as os;
     match cmd {
         Cmd::Delete { path, uuid } => z::Store::delete(&path, uuid)?,
+        Cmd::RepairOwner { path, uuid } => {
+            let path = z::Store::prepare_backing(&path, Some(&uuid.to_string()))?;
+            ensure!(
+                z::Store::open(&path, Some(&os::owner()?))?.volume.uuid == uuid,
+                "Volume changed"
+            );
+            println!("{}", json!({"uuid":uuid,"owner_verified":true}));
+        }
         Cmd::Shrink { path, uuid } => {
-            let path = os::backing(&path, false)?;
+            let path = z::Store::prepare_backing(&path, Some(&uuid.to_string()))?;
             let before = os::allocated(&path)?;
             let old_length = fs::metadata(&path)?.len();
             let mut stdout = std::io::stdout().lock();

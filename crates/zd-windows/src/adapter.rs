@@ -747,7 +747,7 @@ pub fn run(
     options: z::Options,
     gpu: &str,
 ) -> anyhow::Result<()> {
-    let path = os::backing(&path, false)?;
+    let path = z::Store::prepare_backing(&path, managed.as_ref().map(|id| id.expected.as_str()))?;
     let mut pipe = os::Control::new(&drive)?;
     #[cfg(debug_assertions)]
     let mut fixture = None;

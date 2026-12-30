@@ -480,7 +480,7 @@ impl Worker {
                 );
                 self.state.letter = entry.drive.clone();
                 let drive = os::free_drive(&entry.drive)?;
-                os::backing(&entry.path, false)?;
+                os::mount_candidate(&entry.path)?;
                 compatible(&self.cli)?;
                 let v = inspect(&self.cli, &entry.path)?;
                 ensure!(
@@ -640,7 +640,7 @@ impl Worker {
         let drive = os::free_drive(d).context("Choose a free drive letter.")?;
         compatible(&self.cli)?;
         os::runtime_path()?;
-        os::backing(&v.path, false)
+        os::mount_candidate(&v.path)
             .context("Check the volume owner and private NTFS directory.")?;
         let id = Record {
             schema: 1,
@@ -665,7 +665,7 @@ impl Worker {
         let id = &session.id;
         let result = (|| -> Result<_> {
             os::free_drive(&id.drive)?;
-            os::backing(&id.path, false)?;
+            os::mount_candidate(&id.path)?;
             let mut cmd = native(&self.host)?;
             ensure!(
                 !self.record.try_exists()?,

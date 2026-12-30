@@ -267,15 +267,53 @@ use std::{
 };
 use windows_sys::Win32::System::Pipes::*;
 
-fn private(path: &Path) -> Result<()> {
+/// Supply both owner and DACL at creation. An elevated token's default
+/// owner can be BUILTIN\Administrators even inside our private directory.
+pub fn create_container(path: &Path) -> io::Result<File> {
+    let path = wide(path);
+    if path[..path.len() - 1].contains(&0) {
+        return Err(io::ErrorKind::InvalidInput.into());
+    }
+    let mut sd = descriptor(false).map_err(io::Error::other)?;
+    let sa = SECURITY_ATTRIBUTES {
+        nLength: size_of::<SECURITY_ATTRIBUTES>() as u32,
+        lpSecurityDescriptor: sd.as_mut_ptr().cast(),
+        bInheritHandle: 0,
+    };
+    // SAFETY: the descriptor and path live through CreateFileW. File takes
+    // sole ownership of a successful synchronous CREATE_NEW handle.
+    unsafe {
+        let handle = CreateFileW(
+            path.as_ptr(),
+            GENERIC_READ | GENERIC_WRITE,
+            FILE_SHARE_READ | FILE_SHARE_WRITE,
+            &sa,
+            CREATE_NEW,
+            FILE_ATTRIBUTE_NORMAL,
+            null_mut(),
+        );
+        if handle == INVALID_HANDLE_VALUE {
+            return Err(io::Error::last_os_error());
+        }
+        Ok(File::from_raw_handle(handle))
+    }
+}
+
+#[derive(PartialEq, Eq)]
+enum FileOwner {
+    User,
+    Elevated,
+}
+
+fn private_owner(file: &File, path: &Path) -> Result<FileOwner> {
     let mut user = null_mut();
     let mut acl = null_mut();
     let mut sd = null_mut();
     let me = owner()?;
-    // SAFETY: GetNamedSecurityInfo returns owner and ACL backed by sd. No pointers escape its lifetime.
+    // SAFETY: the queried owner, DACL and ACEs all live inside sd until LocalFree.
     unsafe {
-        let code = GetNamedSecurityInfoW(
-            wide(path).as_ptr(),
+        let code = GetSecurityInfo(
+            file.as_raw_handle(),
             SE_FILE_OBJECT,
             OWNER_SECURITY_INFORMATION | DACL_SECURITY_INFORMATION,
             &mut user,
@@ -287,9 +325,18 @@ fn private(path: &Path) -> Result<()> {
         if code != 0 {
             return Err(io::Error::from_raw_os_error(code as i32).into());
         }
-        let valid = !user.is_null()
-            && EqualSid(user, me.as_ptr() as _) != 0
-            && !acl.is_null()
+        let result = classify_owner(user, acl, &me, path);
+        LocalFree(sd);
+        result
+    }
+}
+
+// SAFETY: user and acl must be null or valid pointers into a live security
+// descriptor, and me must contain the current token's complete SID.
+unsafe fn classify_owner(user: PSID, acl: *mut ACL, me: &[u8], path: &Path) -> Result<FileOwner> {
+    unsafe {
+        let mut inherited_full = false;
+        let valid = !acl.is_null()
             && (*acl).AceCount > 0
             && (0..(*acl).AceCount).all(|i| {
                 let mut ace = null_mut();
@@ -297,16 +344,114 @@ fn private(path: &Path) -> Result<()> {
                 {
                     return false;
                 }
-                let sid = std::ptr::addr_of!((*ace.cast::<ACCESS_ALLOWED_ACE>()).SidStart) as PSID;
+                let allow = ace.cast::<ACCESS_ALLOWED_ACE>();
+                inherited_full = (*acl).AceCount == 1
+                    && (*allow).Mask == FILE_ALL_ACCESS
+                    && u32::from((*allow).Header.AceFlags) == INHERITED_ACE;
+                let sid = std::ptr::addr_of!((*allow).SidStart) as PSID;
                 EqualSid(sid, me.as_ptr() as _) != 0
             });
-        LocalFree(sd);
+        let mine = !user.is_null() && EqualSid(user, me.as_ptr() as _) != 0;
+        let elevated = inherited_full
+            && !user.is_null()
+            && IsWellKnownSid(user, WinBuiltinAdministratorsSid) != 0;
         ensure!(
             valid,
             "expected current-user-only ACL on {}",
             path.display()
         );
+        if mine {
+            return Ok(FileOwner::User);
+        }
+        if elevated {
+            return Ok(FileOwner::Elevated);
+        }
+        anyhow::bail!("expected your Windows account to own {}", path.display())
     }
+}
+
+fn private(path: &Path) -> Result<()> {
+    let file = File::options()
+        .access_mode(READ_CONTROL)
+        .custom_flags(FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT)
+        .open(path)?;
+    ensure!(
+        private_owner(&file, path)? == FileOwner::User,
+        "expected your Windows account to own {}",
+        path.display()
+    );
+    Ok(())
+}
+
+/// The desktop may pass this specific legacy case to the host for validation.
+/// Only a verified container may have its owner corrected before mounting.
+pub fn mount_candidate(path: &Path) -> Result<(PathBuf, bool)> {
+    let path = plain_path(path)?;
+    private(path.parent().context("missing volume parent")?)?;
+    let file = File::options()
+        .read(true)
+        .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT)
+        .open(&path)?;
+    single_file(&file)?;
+    let elevated = private_owner(&file, &path)? == FileOwner::Elevated;
+    Ok((path, elevated))
+}
+
+fn single_file(file: &File) -> Result<()> {
+    let mut info = BY_HANDLE_FILE_INFORMATION::default();
+    // SAFETY: the file and output struct live for the duration of this call.
+    unsafe { ok(GetFileInformationByHandle(file.as_raw_handle(), &mut info))? }
+    ensure!(
+        info.nNumberOfLinks == 1
+            && info.dwFileAttributes & (FILE_ATTRIBUTE_REPARSE_POINT | FILE_ATTRIBUTE_DIRECTORY)
+                == 0,
+        "linked file or directory refused"
+    );
+    Ok(())
+}
+
+pub fn repair_elevated_owner(path: &Path, verify: impl FnOnce(File) -> Result<()>) -> Result<()> {
+    let path = plain_path(path)?;
+    ensure!(
+        path.extension()
+            .is_some_and(|e| e.eq_ignore_ascii_case("zdrive")),
+        "expected a .zdrive file"
+    );
+    private(path.parent().context("missing volume parent")?)?;
+    let file = File::options()
+        .access_mode(GENERIC_READ | WRITE_OWNER)
+        .share_mode(0)
+        .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT)
+        .open(&path)
+        .context("Close the volume before correcting its owner")?;
+    lock(&file)?;
+    single_file(&file)?;
+    ensure!(
+        private_owner(&file, &path)? == FileOwner::Elevated,
+        "owner or permissions changed"
+    );
+    verify(file.try_clone()?)?;
+    let me = owner()?;
+    // SAFETY: change only the owner on the same exclusive, validated file.
+    // No data, ACL, group or parent directory permissions are modified.
+    let code = unsafe {
+        SetSecurityInfo(
+            file.as_raw_handle(),
+            SE_FILE_OBJECT,
+            OWNER_SECURITY_INFORMATION,
+            me.as_ptr() as PSID,
+            null_mut(),
+            null_mut(),
+            null_mut(),
+        )
+    };
+    if code != 0 {
+        return Err(io::Error::from_raw_os_error(code as i32).into());
+    }
+    ensure!(
+        private_owner(&file, &path)? == FileOwner::User,
+        "file owner verification failed"
+    );
     Ok(())
 }
 
@@ -402,15 +547,7 @@ pub fn open_for_removal(path: &Path) -> Result<File> {
         .open(path)
         .context("Cannot open exclusively. Unmount the volume and close other handles first.")?;
     lock(&file)?;
-    let mut info = BY_HANDLE_FILE_INFORMATION::default();
-    // SAFETY: the file and output struct live for the duration of this call.
-    unsafe { ok(GetFileInformationByHandle(file.as_raw_handle(), &mut info))? }
-    ensure!(
-        info.nNumberOfLinks == 1
-            && info.dwFileAttributes & (FILE_ATTRIBUTE_REPARSE_POINT | FILE_ATTRIBUTE_DIRECTORY)
-                == 0,
-        "linked file or directory refused"
-    );
+    single_file(&file)?;
     Ok(file)
 }
 
@@ -440,11 +577,7 @@ fn validate_files(p: &Path, create: bool, check_owner: bool) -> Result<()> {
         if check_owner {
             private(p)?;
         }
-        let f = File::open(p)?;
-        let mut info = BY_HANDLE_FILE_INFORMATION::default();
-        // SAFETY: f owns this handle and info is a valid output struct.
-        unsafe { ok(GetFileInformationByHandle(f.as_raw_handle(), &mut info))? }
-        ensure!(info.nNumberOfLinks == 1, "linked file refused");
+        single_file(&File::open(p)?)?;
     }
     Ok(())
 }
@@ -814,4 +947,62 @@ pub fn direct_read(path: &Path) -> Result<(u64, Vec<u64>)> {
     }
     samples.sort_unstable();
     Ok((len as u64, samples))
+}
+
+#[test]
+fn created_container_is_private_and_unique() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let path = dir.path().join("new.zdrive");
+    let file = create_container(&path)?;
+    assert!(private_owner(&file, &path)? == FileOwner::User);
+    assert_eq!(
+        create_container(&path).unwrap_err().kind(),
+        io::ErrorKind::AlreadyExists
+    );
+    std::fs::hard_link(&path, dir.path().join("link.zdrive"))?;
+    assert!(single_file(&file).is_err());
+    Ok(())
+}
+
+#[test]
+fn only_legacy_admin_owner_with_private_inherited_acl_is_repairable() -> Result<()> {
+    let me = owner()?;
+    let sid = sid_text()?;
+    for (owner, entries, repairable) in [
+        ("BA", format!("(A;ID;FA;;;{sid})"), true),
+        ("BA", format!("(A;;FA;;;{sid})"), false),
+        ("BA", format!("(A;ID;FR;;;{sid})"), false),
+        ("BA", format!("(A;ID;FA;;;{sid})(A;ID;FR;;;WD)"), false),
+        ("BA", "(A;ID;FA;;;WD)".into(), false),
+        ("SY", format!("(A;ID;FA;;;{sid})"), false),
+    ] {
+        let text = wide(format!("O:{owner}D:{entries}"));
+        let (mut sd, mut user, mut acl) = (null_mut(), null_mut(), null_mut());
+        let (mut present, mut defaulted) = (0, 0);
+        // SAFETY: Windows parses the fixture and owns all SID and DACL storage
+        // until the descriptor is released after classification.
+        let result = unsafe {
+            ok(ConvertStringSecurityDescriptorToSecurityDescriptorW(
+                text.as_ptr(),
+                1,
+                &mut sd,
+                null_mut(),
+            ))?;
+            ok(GetSecurityDescriptorOwner(sd, &mut user, &mut defaulted))?;
+            ok(GetSecurityDescriptorDacl(
+                sd,
+                &mut present,
+                &mut acl,
+                &mut defaulted,
+            ))?;
+            let result = classify_owner(user, acl, &me, Path::new("test.zdrive"));
+            LocalFree(sd);
+            result
+        };
+        assert_eq!(result.is_ok(), repairable, "{owner} {entries}");
+        if repairable {
+            assert!(result? == FileOwner::Elevated);
+        }
+    }
+    Ok(())
 }

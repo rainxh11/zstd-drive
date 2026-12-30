@@ -86,6 +86,12 @@ Set **Settings → Compression threads** to **Auto** or choose 1–32 threads. A
 
 Large writes compress independent chunks in parallel. A single chunk still uses one thread. If you run several drives at once, try a smaller limit on each one. Open **Benchmark** to compare thread counts on your backing drive.
 
+## Windows file ownership
+
+New containers explicitly belong to the Windows account that created them. Earlier builds run as administrator could assign ownership to the local Administrators group. When mounting or shrinking one of these files, ZstdDrive checks the private directory, inherited access rules and the owner recorded inside the container before correcting its Windows owner. It leaves the access rules and file contents intact.
+
+For an offline correction, verify the UUID with `zdrive inspect` and use `zdrive repair-owner "D:\Volumes\projects.zdrive" --uuid <volume-uuid>`. The command refuses shared files, hard links and containers belonging to another account.
+
 ## If a mount crashes
 
 A red tray badge indicates a failure. When a supervised host exits unexpectedly, the desktop retries up to five times using the same volume UUID and drive letter. It checks that the letter is free before starting a replacement. After 30 seconds of healthy operation the retry count resets. Reopen any interrupted files and verify recent writes. Unsaved application data may be lost.
