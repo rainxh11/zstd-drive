@@ -436,7 +436,17 @@ unsafe fn volume_request(v: *mut Volume, dev: PDEVICE_OBJECT, irp: PIRP, open: O
                 transfer(v, dev, irp, false)
             }
             5..=9 | 20 | 21 => {
-                if matches!(major, 6 | 8 | 21) && volinfo::flags(&(*v).params) & 512 != 0 {
+                let flags = volinfo::flags(&(*v).params);
+                if matches!(major, 7 | 8) && flags & (1 << 8) == 0 {
+                    return Err(INVALID_DEVICE_REQUEST);
+                }
+                if major == 5
+                    && flags & (1 << 6) == 0
+                    && (*sp).Parameters.QueryFile.FileInformationClass == 22
+                {
+                    return Err(INVALID_PARAMETER);
+                }
+                if matches!(major, 6 | 8 | 21) && flags & 512 != 0 {
                     return Err(Status(0xc00000a2));
                 }
                 metadata::handle(v, dev, irp)

@@ -28,6 +28,167 @@ struct Metadata {
     class: u32,
     version: u32,
     flush: Status,
+    stat_access: u32,
+    stat_lx: information::LxStat,
+}
+
+#[repr(C)]
+struct StatQueryWait {
+    event: KEVENT,
+    status: NTSTATUS,
+    information: usize,
+}
+#[repr(align(8))]
+struct AlignedSecurity([u8; 256]);
+unsafe extern "C" fn stat_query_complete(_: PDEVICE_OBJECT, irp: PIRP, context: PVOID) -> NTSTATUS {
+    // SAFETY: caller's stack context remains live through completion; the
+    // completion routine uniquely owns the synthetic IRP.
+    unsafe {
+        let wait = context.cast::<StatQueryWait>();
+        (*wait).status = (*irp).IoStatus.__bindgen_anon_1.Status;
+        (*wait).information = (*irp).IoStatus.Information as usize;
+        IoFreeIrp(irp);
+        KeSetEvent(ptr::addr_of_mut!((*wait).event), 0, 0);
+        0xc0000016u32 as i32 // STATUS_MORE_PROCESSING_REQUIRED
+    }
+}
+/// Send an internal query while the original requestor and grant are live.
+unsafe fn stat_query(
+    device: PDEVICE_OBJECT,
+    file: PFILE_OBJECT,
+    major: u8,
+    output: &mut [u8],
+    names: &[u8],
+) -> Result<usize, (Status, usize)> {
+    // SAFETY: caller retains the device/file and waits at PASSIVE_LEVEL.
+    unsafe {
+        if (*device).StackSize < 1 {
+            return Err((INVALID_DEVICE_REQUEST, 0));
+        }
+        let irp = IoAllocateIrp((*device).StackSize, 0);
+        if irp.is_null() {
+            return Err((INSUFFICIENT_RESOURCES, 0));
+        }
+        let mut wait: StatQueryWait = core::mem::zeroed();
+        wait.status = INTERNAL_ERROR.0 as i32;
+        KeInitializeEvent(
+            ptr::addr_of_mut!(wait.event),
+            _EVENT_TYPE_NotificationEvent,
+            0,
+        );
+        (*irp).RequestorMode = 0;
+        (*irp).AssociatedIrp.SystemBuffer = output.as_mut_ptr().cast();
+        (*irp).UserBuffer = output.as_mut_ptr().cast();
+        let sp = dispatch::stack(irp).sub(1);
+        (*sp).MajorFunction = major;
+        (*sp).FileObject = file;
+        if major == 7 {
+            (*sp).Parameters.QueryEa.Length = output.len() as u32;
+            (*sp).Parameters.QueryEa.EaList = names.as_ptr().cast_mut().cast();
+            (*sp).Parameters.QueryEa.EaListLength = names.len() as u32;
+        } else {
+            (*sp).Parameters.QuerySecurity.Length = output.len() as u32;
+            (*sp).Parameters.QuerySecurity.SecurityInformation = 7;
+        }
+        (*sp).Context = ptr::addr_of_mut!(wait).cast();
+        (*sp).CompletionRoutine = Some(stat_query_complete);
+        (*sp).Control = (SL_INVOKE_ON_CANCEL | SL_INVOKE_ON_SUCCESS | SL_INVOKE_ON_ERROR) as u8;
+        let status = IofCallDriver(device, irp);
+        if status == PENDING.0 as i32 {
+            KeWaitForSingleObject(
+                ptr::addr_of_mut!(wait.event).cast(),
+                _KWAIT_REASON_Executive,
+                0,
+                0,
+                ptr::null_mut(),
+            );
+        }
+        if wait.status < 0 {
+            Err((Status(wait.status as u32), wait.information))
+        } else {
+            Ok(wait.information)
+        }
+    }
+}
+unsafe fn stat_effective_access(device: PDEVICE_OBJECT, file: PFILE_OBJECT) -> u32 {
+    const TAG: u32 = u32::from_le_bytes(*b"sFsW");
+    // SAFETY: caller remains in the originating thread and retains device/file.
+    unsafe {
+        let mut small = AlignedSecurity([0u8; 256]);
+        let mut allocated = ptr::null_mut();
+        let (descriptor, size) = match stat_query(device, file, 20, &mut small.0, &[]) {
+            Ok(size) if size <= small.0.len() => (small.0.as_mut_ptr(), size),
+            Err((status, needed))
+                if status == BUFFER_OVERFLOW
+                    && needed > small.0.len()
+                    && needed <= u32::MAX as usize =>
+            {
+                allocated = ExAllocatePool2(0x40, needed as u64, TAG).cast::<u8>();
+                if allocated.is_null() {
+                    return 0;
+                }
+                let out = slice::from_raw_parts_mut(allocated, needed);
+                match stat_query(device, file, 20, out, &[]) {
+                    Ok(size) if size <= needed => (allocated, size),
+                    _ => {
+                        ExFreePoolWithTag(allocated.cast(), TAG);
+                        return 0;
+                    }
+                }
+            }
+            _ => return 0,
+        };
+        let bytes = slice::from_raw_parts(descriptor, size);
+        if ops::validate_security_descriptor(bytes).is_err()
+            || RtlValidRelativeSecurityDescriptor(descriptor.cast(), size as u32, 0) == 0
+        {
+            if !allocated.is_null() {
+                ExFreePoolWithTag(allocated.cast(), TAG);
+            }
+            return 0;
+        }
+        let mut subject: SECURITY_SUBJECT_CONTEXT = core::mem::zeroed();
+        SeCaptureSubjectContext(&mut subject);
+        let mut granted = 0;
+        let mut status = 0;
+        let ok = SeAccessCheck(
+            descriptor.cast(),
+            &mut subject,
+            0,
+            0x02000000,
+            0,
+            ptr::null_mut(),
+            IoGetFileObjectGenericMapping(),
+            1,
+            &mut granted,
+            &mut status,
+        );
+        SeReleaseSubjectContext(&mut subject);
+        if !allocated.is_null() {
+            ExFreePoolWithTag(allocated.cast(), TAG);
+        }
+        if ok != 0 { granted } else { 0 }
+    }
+}
+unsafe fn stat_lx_eas(
+    device: PDEVICE_OBJECT,
+    file: PFILE_OBJECT,
+) -> Result<information::LxStat, Status> {
+    let mut names = [0u8; 48];
+    for (i, name) in [b"$LXUID", b"$LXGID", b"$LXMOD", b"$LXDEV"]
+        .into_iter()
+        .enumerate()
+    {
+        let offset = i * 12;
+        names[offset..offset + 4]
+            .copy_from_slice(&(if i == 3 { 0u32 } else { 12u32 }).to_le_bytes());
+        names[offset + 4] = 6;
+        names[offset + 5..offset + 11].copy_from_slice(name);
+    }
+    let mut output = [0u8; 128];
+    // SAFETY: caller retains file/device; local buffers remain live through wait.
+    let length = unsafe { stat_query(device, file, 7, &mut output, &names) }.map_err(|e| e.0)?;
+    information::lx_from_eas(output.get(..length).ok_or(INTERNAL_ERROR)?)
 }
 
 fn query_prefix(params: &winfsp_driver::volume::Params, network: bool) -> &[u8] {
@@ -202,6 +363,12 @@ impl Metadata {
                     if !delete || flags & 2 != 0 {
                         (*desc).posix_delete = delete;
                     }
+                    if delete && (*self.node).is_directory {
+                        let _ = resources::notify_delete_pending(
+                            (*self.volume).notify.as_mut_ptr(),
+                            self.node,
+                        );
+                    }
                     resources::invalidate_fast_info(self.node);
                     Ok((SUCCESS, 0))
                 }
@@ -302,6 +469,9 @@ impl Metadata {
                         );
                     }
                     let status = file::query_file(irp, sp, out, &info, state);
+                    if status == SUCCESS && matches!(self.class, 68 | 70) {
+                        information::finish_stat(self.class, out, self.stat_access, self.stat_lx)?;
+                    }
                     Ok((status, (*irp).IoStatus.Information as usize))
                 }
                 ops::QUERY_STREAM => {
@@ -325,13 +495,12 @@ impl Metadata {
                         &mut (*(*self.file).FsContext2.cast::<file::OwnedFileDescriptor>())
                             .directory;
                     let index = (*sp).Flags & SL_INDEX_SPECIFIED as u8 != 0;
-                    let start = if index {
-                        (*sp).Parameters.QueryEa.EaIndex
-                    } else if (*sp).Flags & SL_RESTART_SCAN as u8 != 0 {
-                        1
-                    } else {
-                        cursor.ea_index
-                    };
+                    let generation = (*self.node).ea_generation;
+                    let start = cursor.ea.start(
+                        index.then(|| (*sp).Parameters.QueryEa.EaIndex),
+                        (*sp).Flags & SL_RESTART_SCAN as u8 != 0,
+                        generation,
+                    )?;
                     let single = (*sp).Flags & SL_RETURN_SINGLE_ENTRY as u8 != 0;
                     let (effect, next) =
                         ops::copy_ea_index(reply.payload(24)?, out, start, index, single, |c| {
@@ -341,7 +510,7 @@ impl Metadata {
                                 RtlUpperChar(c as i8) as u8
                             }
                         })?;
-                    cursor.ea_index = next;
+                    cursor.ea.advance(effect.status, next, generation);
                     Ok((effect.status, effect.written))
                 }
                 ops::SET_EA | ops::SET_SECURITY => {
@@ -363,6 +532,7 @@ impl Metadata {
                         }
                         FILE_NOTIFY_CHANGE_SECURITY
                     } else {
+                        (*self.node).ea_generation = (*self.node).ea_generation.wrapping_add(1);
                         FILE_NOTIFY_CHANGE_EA
                     };
                     notify(self.volume, self.node, filter, FILE_ACTION_MODIFIED);
@@ -403,8 +573,10 @@ unsafe impl transport::Operation for Metadata {
                     )?
                 }
                 ops::SET_INFORMATION if matches!(self.class, 13 | 64) => {
-                    let flags =
-                        information::disposition(self.class, system(irp, self.len, false)?)?;
+                    let flags = information::effective_disposition(information::disposition(
+                        self.class,
+                        system(irp, self.len, false)?,
+                    )?);
                     let op = if self.class == 13 {
                         SetInformation::Disposition(flags != 0)
                     } else {
@@ -563,6 +735,30 @@ unsafe extern "C" fn retry_rename(
         }
     }
 }
+unsafe extern "C" fn retry_disposition(
+    device: PDEVICE_OBJECT,
+    irp: PIRP,
+    context: PVOID,
+    status: NTSTATUS,
+) {
+    // SAFETY: the oplock worker retains the volume and uniquely owns the IRP;
+    // prepost released the original resource grant before this callback.
+    unsafe {
+        let scope = dispatch::DispatchScope::resume(irp);
+        let result = if status < 0 {
+            Err(Status(status as u32))
+        } else if (*irp).Cancel != 0 {
+            Err(CANCELLED)
+        } else {
+            handle_inner(context.cast(), device, irp, None)
+        };
+        drop(scope);
+        let (s, n) = result.unwrap_or_else(|e| (e, 0));
+        if s != PENDING {
+            dispatch::complete(irp, s, n);
+        }
+    }
+}
 unsafe fn handle_inner(
     volume: *mut Volume,
     device: PDEVICE_OBJECT,
@@ -617,6 +813,9 @@ unsafe fn handle_inner(
             8 => {
                 let len = (*sp).Parameters.SetEa.Length;
                 memory::capture(irp, len, true)?;
+                if let Err(failure) = crate::ea::validate(system(irp, len as usize, false)?) {
+                    return Ok(failure);
+                }
                 (ops::SET_EA, len, 0)
             }
             9 => (11, 0, 0),
@@ -633,6 +832,21 @@ unsafe fn handle_inner(
         } else {
             None
         };
+        let mut stat_access = 0;
+        let mut stat_lx = information::LxStat::default();
+        if kind == ops::QUERY_INFORMATION && matches!(class, 68 | 70) {
+            let required = if class == 68 { 72 } else { 96 };
+            if volinfo::flags(&(*volume).params) & (1 << 26) == 0 {
+                return Err(INVALID_PARAMETER);
+            }
+            if (len as usize) < required {
+                return Err(BUFFER_TOO_SMALL);
+            }
+            stat_access = stat_effective_access(device, file);
+            if class == 70 && volinfo::flags(&(*volume).params) & (1 << 8) != 0 {
+                stat_lx = stat_lx_eas(device, file)?;
+            }
+        }
         if !resources::acquire(node, FULL, true, true) {
             return Err(INSUFFICIENT_RESOURCES);
         }
@@ -659,6 +873,49 @@ unsafe fn handle_inner(
             resources::release(node, FULL);
             return result;
         }
+        if kind == ops::SET_INFORMATION && matches!(class, 13 | 64) {
+            let owned = node.cast::<file::OwnedFileNode>();
+            let validation = system(irp, len as usize, false).and_then(|data| {
+                information::validate_disposition(
+                    class,
+                    data,
+                    volinfo::flags(&(*volume).params) & (1 << 29) != 0,
+                    (*owned).name.Length == 2,
+                    (*owned).posix_deleted,
+                )
+            });
+            let flags = match validation {
+                Ok(flags) => flags,
+                Err(s) => {
+                    resources::release(node, FULL);
+                    return Err(s);
+                }
+            };
+            if flags & 1 != 0 {
+                match resources::check_oplock_async(
+                    volume,
+                    device,
+                    node,
+                    irp,
+                    FULL,
+                    ptr::null_mut(),
+                    0,
+                    volume.cast(),
+                    retry_disposition,
+                ) {
+                    Ok(resources::AsyncOplockResult::Pending) => return Ok((PENDING, 0)),
+                    Ok(resources::AsyncOplockResult::Ready(s)) if s >= 0 => {}
+                    result => {
+                        resources::release(node, FULL);
+                        return Err(match result {
+                            Ok(resources::AsyncOplockResult::Ready(s)) => Status(s as u32),
+                            Err(s) => s,
+                            _ => INTERNAL_ERROR,
+                        });
+                    }
+                }
+            }
+        }
         if kind == ops::SET_INFORMATION && matches!(class, 13 | 64 | 19 | 20) {
             let checked = (|| {
                 let data = system(irp, len as usize, false)?;
@@ -684,7 +941,6 @@ unsafe fn handle_inner(
                 } else {
                     let flags = information::disposition(class, data)?;
                     if flags & 1 != 0
-                        && (flags & 2 == 0 || flags & 4 != 0)
                         && MmFlushImageSection(sections, _MMFLUSH_TYPE_MmFlushForDelete) == 0
                     {
                         return Err(Status(0xc0000121));
@@ -698,6 +954,51 @@ unsafe fn handle_inner(
             }
         }
         let table = ptr::addr_of_mut!((*volume).files).cast();
+        if kind == ops::SET_INFORMATION
+            && matches!(class, 13 | 64)
+            && !(*node).is_directory
+            && volinfo::flags(&(*volume).params) & (1 << 30) != 0
+        {
+            let decision = (|| {
+                let flags = information::effective_disposition(information::disposition(
+                    class,
+                    system(irp, len as usize, false)?,
+                )?);
+                let mut counter = 0;
+                let now = KeQueryInterruptTimePrecise(&mut counter);
+                let shortcut = resources::with_referenced_state(table, node, |state| {
+                    let attrs = (state.info_expires != 0 && now < state.info_expires)
+                        .then_some(state.info.attributes);
+                    let decision = information::disposition_shortcut(flags, attrs)?;
+                    if decision.is_ok() {
+                        state.delete_pending = flags & 1 != 0;
+                    }
+                    Some(decision)
+                })
+                .ok_or(INTERNAL_ERROR)?;
+                Ok::<_, Status>((flags, shortcut))
+            })();
+            let (flags, shortcut) = match decision {
+                Ok(value) => value,
+                Err(s) => {
+                    resources::release(node, FULL);
+                    return Err(s);
+                }
+            };
+            if let Some(result) = shortcut {
+                if result.is_ok() {
+                    let delete = flags & 1 != 0;
+                    (*file).DeletePending = delete as u8;
+                    let desc = desc.cast::<file::OwnedFileDescriptor>();
+                    if !delete || flags & 2 != 0 {
+                        (*desc).posix_delete = delete;
+                    }
+                    resources::invalidate_fast_info(node);
+                }
+                resources::release(node, FULL);
+                return result.map(|()| (SUCCESS, 0));
+            }
+        }
         let rename = if kind == ops::SET_INFORMATION && matches!(class, 10 | 65) {
             let b = (*volume).params.bytes();
             let max = u16::from_le_bytes([b[6], b[7]]) as usize;
@@ -800,6 +1101,8 @@ unsafe fn handle_inner(
             class,
             version,
             flush,
+            stat_access,
+            stat_lx,
         };
         if matches!(
             kind,

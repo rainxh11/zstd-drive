@@ -556,6 +556,44 @@ mod tests {
     use super::*;
     use core::{num::NonZeroU64, ptr::NonNull};
     #[test]
+    fn stream_basic_update_keeps_main_directory_and_sizes() {
+        let mut main = winfsp_driver::nodes::Node::new(9);
+        main.info.attributes = crate::wdk::FILE_ATTRIBUTE_DIRECTORY;
+        main.info.file_size = 100;
+        main.info.allocation_size = 4096;
+        main.info_expires = 13;
+        let stream = winfsp_driver::nodes::FileInfo {
+            attributes: crate::wdk::FILE_ATTRIBUTE_HIDDEN,
+            file_size: 2,
+            allocation_size: 4096,
+            creation_time: 20,
+            last_write_time: 30,
+            ea_size: 40,
+            ..Default::default()
+        };
+        merge_stream_basic(&mut main, &stream, 77);
+        assert_eq!(
+            main.info.attributes,
+            crate::wdk::FILE_ATTRIBUTE_DIRECTORY | crate::wdk::FILE_ATTRIBUTE_HIDDEN
+        );
+        assert_eq!(
+            (main.info.file_size, main.info.allocation_size),
+            (100, 4096)
+        );
+        assert_eq!(
+            (
+                main.info.creation_time,
+                main.info.last_write_time,
+                main.info.ea_size
+            ),
+            (20, 30, 40)
+        );
+        assert_eq!(
+            (main.info_expires, main.basic_expires, main.info_change),
+            (13, 77, 1)
+        );
+    }
+    #[test]
     fn attach_sets_native_file_object_and_access_state() {
         // WDK objects consist of zero-valid integer, pointer and union fields.
         // SAFETY: WDK structs here have zero-valid fields.
@@ -887,13 +925,11 @@ unsafe impl crate::transport::Operation for CloseOperation {
     unsafe fn finish(
         &mut self,
         _irp: crate::wdk::PIRP,
-        result: Result<&winfsp_driver::wire::Reply<'_>, Status>,
+        _result: Result<&winfsp_driver::wire::Reply<'_>, Status>,
     ) -> (Status, usize) {
-        match result {
-            Ok(reply) if reply.kind == ops::CLOSE => (reply.status, 0),
-            Ok(_) => (winfsp_driver::status::INTERNAL_ERROR, 0),
-            Err(status) => (status, 0),
-        }
+        // Local teardown is already complete; upstream completes the
+        // best-effort CLOSE IRP successfully regardless of its reply.
+        (SUCCESS, 0)
     }
 }
 
@@ -902,7 +938,7 @@ mod close_tests {
     use super::*;
     use crate::transport::Operation;
     #[test]
-    fn close_transport_encodes_context_and_propagates_response() {
+    fn close_transport_encodes_context_and_finishes_after_queue_cancellation() {
         let mut operation = CloseOperation {
             node_context: 11,
             handle_context: 12,
@@ -928,7 +964,29 @@ mod close_tests {
         // SAFETY: CloseOperation does not dereference the IRP pointer.
         let result = unsafe { operation.finish(core::ptr::null_mut(), Ok(&reply)) };
         assert_eq!(result, (SUCCESS, 0));
+        // SAFETY: CloseOperation does not dereference the IRP pointer.
+        let result = unsafe {
+            operation.finish(core::ptr::null_mut(), Err(winfsp_driver::status::CANCELLED))
+        };
+        assert_eq!(result, (SUCCESS, 0));
     }
+}
+
+fn merge_stream_basic(
+    main: &mut winfsp_driver::nodes::Node,
+    stream: &winfsp_driver::nodes::FileInfo,
+    expires: u64,
+) {
+    const DIRECTORY: u32 = crate::wdk::FILE_ATTRIBUTE_DIRECTORY;
+    main.info.attributes = (main.info.attributes & DIRECTORY) | (stream.attributes & !DIRECTORY);
+    main.info.reparse_tag = stream.reparse_tag;
+    main.info.creation_time = stream.creation_time;
+    main.info.last_access_time = stream.last_access_time;
+    main.info.last_write_time = stream.last_write_time;
+    main.info.change_time = stream.change_time;
+    main.info.ea_size = stream.ea_size;
+    main.basic_expires = expires;
+    main.info_change = main.info_change.wrapping_add(1);
 }
 
 /// Commit a validated metadata response to a published native node and its
@@ -999,6 +1057,20 @@ pub unsafe fn complete_native_metadata(
     let (effect, info, delete_pending) = result;
     if !effect.updated {
         return Ok((effect, None));
+    }
+    // WinFsp stores stream sizes on the stream node but shares basic metadata
+    // with the main file. The caller holds the main resource even for streams.
+    // SAFETY: the stream retains a reference to its main file; the table lock
+    // serializes both state updates and the caller owns the main resource.
+    unsafe {
+        let main = (*node).main_file;
+        if !main.is_null() {
+            crate::resources::with_referenced_state(table, main, |state| {
+                merge_stream_basic(state, &info, expires)
+            })
+            .ok_or(INVALID_PARAMETER)?;
+            crate::resources::invalidate_fast_info(main);
+        }
     }
     // SAFETY: Caller holds the node main resource exclusively.
     unsafe { crate::resources::invalidate_fast_info(node) };
@@ -1172,6 +1244,7 @@ pub struct OwnedFileNode {
     pub security_cache: crate::fastopen::SecurityCache,
     pub posix_deleted: bool,
     detached_next: *mut OwnedFileNode,
+    detached_refs: usize,
     pub volume: crate::volume::Reference,
     pub device: crate::wdk::PDEVICE_OBJECT,
     pub name: crate::wdk::UNICODE_STRING,
@@ -1847,7 +1920,6 @@ struct CleanupOperation {
     flush_and_purge: bool,
     notify_completion: bool,
     owner: bool,
-    rename_owner: bool,
 }
 #[cfg(not(test))]
 impl CleanupOperation {
@@ -1870,6 +1942,8 @@ impl CleanupOperation {
                         },
                         FILE_ACTION_REMOVED,
                     )
+                } else if (*self.node.cast::<OwnedFileNode>()).posix_deleted {
+                    (0, 0)
                 } else {
                     (
                         if self.flags & 4 != 0 {
@@ -1959,13 +2033,6 @@ impl Drop for CleanupOperation {
                 crate::resources::release_owner(self.node, crate::resources::FULL, self.irp.cast());
                 self.owner = false;
             }
-            if self.rename_owner {
-                crate::fsctl::release_rename_owner(
-                    (*self.volume).notify_session.as_mut_ptr(),
-                    self.irp.cast(),
-                );
-                self.rename_owner = false;
-            }
             if crate::resources::dereference(self.node) {
                 free_file_node(core::ptr::NonNull::new_unchecked(self.node.cast()));
             }
@@ -2012,7 +2079,9 @@ unsafe impl crate::transport::Operation for CleanupOperation {
         self.notify_completion = result.is_ok() && received == SUCCESS;
         // SAFETY: transport transferred the exclusive IRP and resource grant.
         let local = unsafe { self.complete_local() };
-        (local.err().unwrap_or(received), 0)
+        // CLEANUP is best effort: a stopped user-mode queue must not turn an
+        // otherwise completed local cleanup into a failed close operation.
+        (local.err().unwrap_or(SUCCESS), 0)
     }
 }
 
@@ -2063,16 +2132,10 @@ pub unsafe fn dispatch_cleanup(
         if unit == 0 {
             return (INVALID_PARAMETER, 0);
         }
-        let rename = (*volume).notify_session.as_mut_ptr();
-        if !crate::fsctl::acquire_rename_exclusive(rename, true) {
-            return (Status(0xc00000d8), 0);
-        }
         if !crate::resources::reference(node) {
-            crate::fsctl::release_rename(rename);
             return (winfsp_driver::status::INSUFFICIENT_RESOURCES, 0);
         }
         if !crate::resources::acquire(node, crate::resources::FULL, true, true) {
-            crate::fsctl::release_rename(rename);
             if crate::resources::dereference(node) {
                 free_file_node(core::ptr::NonNull::new_unchecked(node.cast()));
             }
@@ -2090,7 +2153,6 @@ pub unsafe fn dispatch_cleanup(
             Ok(value) => value,
             Err(error) => {
                 crate::resources::release(node, crate::resources::FULL);
-                crate::fsctl::release_rename(rename);
                 if crate::resources::dereference(node) {
                     free_file_node(core::ptr::NonNull::new_unchecked(owned));
                 }
@@ -2140,7 +2202,6 @@ pub unsafe fn dispatch_cleanup(
         }
         let contexts = ((*desc).native.user_context, (*desc).native.user_context2);
         crate::resources::set_owner(node, crate::resources::FULL, irp.cast());
-        crate::fsctl::set_rename_owner(rename, irp.cast());
         let mut operation = CleanupOperation {
             volume,
             node,
@@ -2153,7 +2214,6 @@ pub unsafe fn dispatch_cleanup(
             flush_and_purge,
             notify_completion: false,
             owner: true,
-            rename_owner: true,
         };
         let should_post = flags & (1 | 2 | 4 | 16 | 32) != 0 || volume_flags & (1 << 10) == 0;
         if !should_post {
@@ -2272,9 +2332,10 @@ pub unsafe fn link_stream_from_table(
 /// Releases transferred table references only after leaving the table lock.
 ///
 /// # Safety
-/// The table and node are live; caller holds the main resource exclusively and
-/// prevents conflicting rename/publication for this volume. Every table entry
-/// is an OwnedFileNode and can be linked temporarily while detached.
+/// The table and node are live; caller holds the node's main resource
+/// exclusively. Rename holds the same resource while changing this node's
+/// name, and the table lock serializes publication and stream detachment.
+/// Every table entry is an OwnedFileNode and can be linked while detached.
 pub unsafe fn detach_file_and_streams(
     table: *mut crate::resources::NativeContextTable,
     node: *mut crate::resources::NativeFileNode,
@@ -2298,14 +2359,15 @@ pub unsafe fn detach_file_and_streams(
                 let mut seen = head;
                 while !seen.is_null() {
                     if seen == entry {
-                        // A prior detached slot still owns a reference, so
-                        // releasing this duplicate cannot destroy the node.
-                        let _ = crate::resources::dereference(detached);
+                        // Keep every transferred table reference until after
+                        // the table lock is released, including duplicate slots.
+                        (*entry).detached_refs += 1;
                         return;
                     }
                     seen = (*seen).detached_next;
                 }
                 (*entry).detached_next = head;
+                (*entry).detached_refs = 1;
                 head = entry;
             },
         );
@@ -2313,8 +2375,13 @@ pub unsafe fn detach_file_and_streams(
             let current = head;
             head = (*current).detached_next;
             (*current).detached_next = core::ptr::null_mut();
-            if crate::resources::dereference(core::ptr::addr_of_mut!((*current).native)) {
-                free_file_node(core::ptr::NonNull::new_unchecked(current));
+            let references = (*current).detached_refs;
+            (*current).detached_refs = 0;
+            for _ in 0..references {
+                if crate::resources::dereference(core::ptr::addr_of_mut!((*current).native)) {
+                    free_file_node(core::ptr::NonNull::new_unchecked(current));
+                    break;
+                }
             }
         }
         count

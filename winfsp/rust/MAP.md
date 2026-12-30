@@ -12,11 +12,11 @@ I use the [patched upstream revision](DECISIONS.md) as the baseline. This table 
 | iop.c, util.c, psbuffer.c | dispatch.rs, transport.rs, memory.rs, seh.rs, [wire](src/wire.rs) | Fresh transfer slot clearing, inherited locks, protected buffer operations, mappings, request ownership and status translation |
 | callbacks.c, read.c, write.c | resources.rs, cache.rs, readwrite.rs, entry.rs | Fast I/O, cached copy, paging, MDL handback and direct transfers |
 | file.c, meta.c | file.rs, resources.rs, metacache.rs, [node state](src/nodes/mod.rs) | Pinned FCBs, resource owners, share accounting, indexed names and metadata invalidation |
-| name.c, create.c | create.rs, fastopen.rs, reparse.rs, [counted names](src/name.rs) | Security context capture, relative names, stream main-file opens, oplocks, overwrite, symlink and other reparse completions |
+| name.c, create.c | create.rs, fastopen.rs, reparse.rs, [counted names](src/name.rs) | Security context capture, relative names, stream main-file opens, oplock breaks on sharing conflicts, overwrite, symlink and other reparse completions |
 | cleanup.c, close.c | file.rs, create.rs | Last-handle cleanup, deleted streams, close transactions and descriptor destruction |
-| fileinfo.c, volinfo.c | metadata.rs, information.rs, rename.rs, volinfo.rs | File and volume information, EOF and allocation changes, subtree renames, positions, labels and geometry |
-| dirctl.c | directory.rs, fsctl.rs, [records](src/ops/mod.rs) | Enumeration filters, resume markers, directory watches and external notifications |
-| security.c, ea.c | metadata.rs, fastopen.rs, ea.rs, file.rs | Self-relative descriptors, access checks, indexed and named EA queries and updates |
+| fileinfo.c, volinfo.c | metadata.rs, information.rs, rename.rs, volinfo.rs | File and volume information, Windows and Linux stat queries, EOF and allocation changes, subtree renames, positions, labels and geometry |
+| dirctl.c | directory.rs, fsctl.rs, [records](src/ops/mod.rs) | Enumeration filters, exact filename lookup, resume markers, directory watches and external notifications |
+| security.c, ea.c | metadata.rs, fastopen.rs, ea.rs, file.rs | Self-relative descriptors, access checks, EA validation, indexed and named queries, updates and enumeration invalidation |
 | devctl.c, fsctl.c, lockctl.c | fsctl.rs, entry.rs, resources.rs | Device controls, retrieval pointers, reparse buffers, byte-range locking and oplocks |
 | flush.c, shutdown.c | flush.rs, metadata.rs, entry.rs | Volume and root flush, individual file flush and the upstream unsupported shutdown status |
 | statistics.c, debug.c, trace.c | fsctl.rs, [statistics](src/statistics.rs), trace.rs | Per-processor counters and optional debugger output without file names or pointers |

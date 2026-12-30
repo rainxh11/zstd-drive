@@ -39,8 +39,8 @@ The `image` feature selects the kernel-only panic handler. As in Microsoft's WDM
 * [Rust assembly](kernel/src/seh.rs) confines exception handling to the individual Windows call. The offline tests cover controlled exceptions in a user process. Each live WDK path still needs guest validation.
 * A per-thread registry distinguishes this driver's top-level IRPs from foreign packets. Only nested dispatches on the same file node inherit the parent's private lock flags. A rename that keeps encountering the same oplock after a break can return `STATUS_CANT_WAIT`.
 
-## Offline results on 30 December 2026
+## Offline results on 31 December 2026
 
-I used Rust 1.99.1 on x86_64-pc-windows-msvc, WDK 10.0.26100.6584 and SDK 10.0.26100.0. All 54 core and 61 kernel-crate tests passed in debug and release. The MSVC reference matched all 70 records, including 128 top-level inheritance cases. The linked image imports 209 functions and data symbols from ntoskrnl.exe and has 27 exception guards.
+I used Rust 1.99.1 on x86_64-pc-windows-msvc, WDK 10.0.26100.6584 and SDK 10.0.26100.0. All 54 core and 79 kernel-crate tests passed in debug and release. The MSVC reference matched all 70 records, including 128 top-level inheritance cases. The linked image imports 215 functions and data symbols from ntoskrnl.exe and has 27 exception guards.
 
 All four tests in the concurrency binary passed 100 consecutive release runs. Each run includes 2,048 queued owners competing across eight host threads and 32,768 batched transfers with reverse-order and duplicate replies. A separate test exercises 10,000 slot reuses. These counts describe offline tests only.

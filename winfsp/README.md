@@ -1,10 +1,10 @@
 # WinFsp VHDX compatibility experiment
 
-Keep live Docker and WSL disks on native NTFS. This folder contains a C patch for the WinFsp 2026 kernel driver and a disposable guest test. The ZstdDrive installer and Scoop package continue to use separately installed WinFsp. They never install this driver.
+Keep live Docker and WSL disks on native NTFS. This folder contains the [Rust x64 driver](rust/README.md), its patched WinFsp 2026 reference and the disposable guest tests. The ZstdDrive installer and Scoop package continue to use separately installed WinFsp. They never install these experimental drivers.
 
 ## Scope
 
-The [all-Rust port](rust/README.md) is in progress. It builds as an offline library. The build and guest results below apply only to the patched C baseline.
+I build the Rust kernel image separately and test it with the stock WinFsp user-mode library in an isolated Hyper-V guest. See the [source map](rust/MAP.md) and [Rust guest results](rust/GUEST.md). The build and results below cover the patched C baseline.
 
 The Windows crash dump showed a bugcheck 0x1E while the virtual disk driver was expanding valid data length. The call passed through Filter Manager into WinFsp. The [maintainer's stack in WinFsp issue 651](https://github.com/winfsp/winfsp/issues/651#issuecomment-3848106659) shows a similar operation. The available symbols do not establish the exact faulting WinFsp source line in our dump.
 

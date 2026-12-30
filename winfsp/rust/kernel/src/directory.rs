@@ -7,7 +7,9 @@ pub struct Cursor {
     marker_len: u16,
     ended: bool,
     matched: bool,
-    pub ea_index: u32,
+    case_sensitive: bool,
+    initialized: bool,
+    pub ea: crate::ea::Enumeration,
 }
 impl Cursor {
     pub const fn new() -> Self {
@@ -18,8 +20,14 @@ impl Cursor {
             marker_len: 0,
             ended: false,
             matched: false,
-            ea_index: 1,
+            case_sensitive: false,
+            initialized: false,
+            ea: crate::ea::Enumeration::new(),
         }
+    }
+    /// Record the create request's effective case-sensitivity for this handle.
+    pub fn set_case_sensitive(&mut self, value: bool) {
+        self.case_sensitive = value;
     }
 }
 impl Default for Cursor {
@@ -30,6 +38,41 @@ impl Default for Cursor {
 use winfsp_driver::{ops, status::*};
 const NO_MORE: Status = Status(0x80000006);
 const NOT_FOUND: Status = Status(0xc000000f);
+fn validate_query(class: u32, length: usize) -> Result<(), Status> {
+    let base = match class {
+        1 => 64,
+        2 => 68,
+        3 => 94,
+        12 => 12,
+        37 => 104,
+        38 => 80,
+        _ => return Err(Status(0xc0000003)),
+    };
+    if length <= base {
+        return Err(BUFFER_TOO_SMALL);
+    }
+    Ok(())
+}
+fn backend_query_length(exact: bool, max_component: u16) -> usize {
+    if exact {
+        (104 + usize::from(max_component) * 2)
+            .next_multiple_of(8)
+            .min(65536)
+    } else {
+        65536
+    }
+}
+fn expression_copy(
+    expression: &[u16],
+    insensitive: bool,
+    mut upcase: impl FnMut(u16) -> u16,
+    output: &mut [u16; 256],
+) -> usize {
+    for (dst, &ch) in output.iter_mut().zip(expression) {
+        *dst = if insensitive { upcase(ch) } else { ch };
+    }
+    expression.len()
+}
 struct Format {
     class: u32,
     single: bool,
@@ -49,7 +92,43 @@ impl Cursor {
         self.marker_len = 0;
         self.ended = false;
         self.matched = false;
+        self.initialized = true;
         Ok(())
+    }
+    fn configure(
+        &mut self,
+        name: Option<&[u16]>,
+        restart: bool,
+        index: bool,
+    ) -> Result<(), Status> {
+        if !self.initialized {
+            return self.restart(name);
+        }
+        if restart {
+            return self.restart(name.filter(|n| !n.is_empty()));
+        }
+        if index && let Some(name) = name.filter(|n| !n.is_empty()) {
+            if name.len() > 255 {
+                return Err(INVALID_PARAMETER);
+            }
+            self.marker[..name.len()].copy_from_slice(name);
+            self.marker[name.len()] = 0;
+            self.marker_len = name.len() as u16;
+            self.ended = false;
+            self.matched = false;
+        }
+        Ok(())
+    }
+    fn is_wild(&self) -> bool {
+        self.pattern_len == 0
+            || self.pattern[..self.pattern_len as usize]
+                .iter()
+                .any(|&c| matches!(c, 0x2a | 0x3f | 0x3c | 0x3e | 0x22))
+    }
+    fn forwarded_pattern(&self, flags: u32) -> (bool, bool) {
+        let exact = flags & (1 << 13) != 0 && !self.is_wild();
+        let match_all = self.pattern_len == 0 || self.pattern[..self.pattern_len as usize] == [42];
+        (exact || (flags & (1 << 11) != 0 && !match_all), exact)
     }
     fn terminal_status(&self) -> Status {
         if self.matched { NO_MORE } else { NOT_FOUND }
@@ -161,6 +240,8 @@ mod native {
         mapping: Option<memory::Mapping>,
         length: u32,
         flags: u32,
+        max_component: u16,
+        query_length: usize,
         retry: bool,
     }
     impl Drop for Directory {
@@ -178,7 +259,7 @@ mod native {
             if !reply.status.success() {
                 return Err(reply.status);
             }
-            let n = reply.check_transfer(LIMIT)?;
+            let n = reply.check_transfer(self.query_length)?;
             // SAFETY: the user process sees only its scratch mapping.
             // Conversion takes place in two private, non-overlapping regions.
             unsafe {
@@ -199,14 +280,22 @@ mod native {
                     offset: self.flags & (1 << 27) != 0,
                 };
                 let cursor = &mut (*self.desc).directory;
+                let insensitive = !cursor.case_sensitive;
                 let result = cursor.copy(data, out, format, |pattern, name| {
                     if pattern.is_empty() || pattern == [42] {
                         return Ok(true);
                     }
+                    let mut uppercase = [0u16; 256];
+                    let length = expression_copy(
+                        pattern,
+                        insensitive,
+                        |c| RtlUpcaseUnicodeChar(c),
+                        &mut uppercase,
+                    );
                     let mut expression = UNICODE_STRING {
-                        Length: core::mem::size_of_val(pattern) as u16,
-                        MaximumLength: core::mem::size_of_val(pattern) as u16,
-                        Buffer: pattern.as_ptr().cast_mut(),
+                        Length: (length * 2) as u16,
+                        MaximumLength: (length * 2) as u16,
+                        Buffer: uppercase.as_mut_ptr(),
                     };
                     let mut path = UNICODE_STRING {
                         Length: name.len() as u16,
@@ -216,7 +305,7 @@ mod native {
                     Ok(crate::seh::guarded::FsRtlIsNameInExpression(
                         &mut expression,
                         &mut path,
-                        (self.flags & 1 == 0) as u8,
+                        insensitive as u8,
                         ptr::null_mut(),
                     )? != 0)
                 })?;
@@ -249,7 +338,27 @@ mod native {
                         2 * (cursor.marker_len as usize + 1),
                     )
                 });
-                let mapping = memory::Mapping::scratch(self.buffer.cast(), LIMIT as u32)?;
+                let (pass_pattern, exact) = cursor.forwarded_pattern(self.flags);
+                self.query_length = backend_query_length(exact, self.max_component);
+                // Upstream captures case-insensitive expressions in uppercase;
+                // providers see that same expression, not the original spelling.
+                let mut forwarded = [0u16; 256];
+                if pass_pattern {
+                    expression_copy(
+                        &cursor.pattern[..cursor.pattern_len as usize],
+                        !cursor.case_sensitive,
+                        |c| RtlUpcaseUnicodeChar(c),
+                        &mut forwarded,
+                    );
+                }
+                let pattern = pass_pattern.then(|| {
+                    slice::from_raw_parts(
+                        forwarded.as_ptr().cast(),
+                        2 * (cursor.pattern_len as usize + 1),
+                    )
+                });
+                let mapping =
+                    memory::Mapping::scratch(self.buffer.cast(), self.query_length as u32)?;
                 let address = mapping.address()?;
                 self.mapping = Some(mapping);
                 let contexts = (d.native.user_context, d.native.user_context2);
@@ -260,10 +369,10 @@ mod native {
                     hint,
                     contexts,
                     address,
-                    LIMIT as u32,
-                    None,
+                    self.query_length as u32,
+                    pattern,
                     marker,
-                    self.flags & 1,
+                    u32::from(cursor.case_sensitive) | (u32::from(exact) << 1),
                 )?
                 .len())
             }
@@ -306,29 +415,39 @@ mod native {
                 return Err(INVALID_DEVICE_REQUEST);
             }
             let query = (*sp).Parameters.QueryDirectory;
-            if query.Length == 0 {
-                return Err(BUFFER_TOO_SMALL);
-            }
+            validate_query(query.FileInformationClass as u32, query.Length as usize)?;
             memory::lock(irp, query.Length, Access::Write)?;
             if !resources::acquire(node, FULL, true, true) {
                 return Err(INSUFFICIENT_RESOURCES);
             }
             let result = (|| {
                 let c = &mut (*desc).directory;
-                if (*sp).Flags & SL_RESTART_SCAN as u8 != 0 || (c.marker_len == 0 && !c.ended) {
-                    let pattern = if query.FileName.is_null() {
-                        None
+                let name = if query.FileName.is_null() {
+                    None
+                } else {
+                    let p = &*query.FileName;
+                    if p.Length & 1 != 0
+                        || p.Length > p.MaximumLength
+                        || (p.Length != 0 && (p.Buffer.is_null() || !p.Buffer.is_aligned()))
+                    {
+                        return Err(INVALID_PARAMETER);
+                    }
+                    Some(if p.Length == 0 {
+                        &[][..]
                     } else {
-                        let p = &*query.FileName;
-                        if p.Length & 1 != 0 || p.Length > p.MaximumLength || p.Buffer.is_null() {
-                            return Err(INVALID_PARAMETER);
-                        }
-                        Some(slice::from_raw_parts(p.Buffer, p.Length as usize / 2))
-                    };
-                    c.restart(pattern)?;
-                }
+                        slice::from_raw_parts(p.Buffer, p.Length as usize / 2)
+                    })
+                };
+                c.configure(
+                    name,
+                    (*sp).Flags & SL_RESTART_SCAN as u8 != 0,
+                    (*sp).Flags & SL_INDEX_SPECIFIED as u8 != 0,
+                )?;
                 if c.ended {
                     return Err(c.terminal_status());
+                }
+                if c.matched && !c.is_wild() {
+                    return Err(NO_MORE);
                 }
                 let buffer: *mut u8 = ExAllocatePool2(0x40, (2 * LIMIT) as u64, TAG).cast();
                 if buffer.is_null() {
@@ -341,6 +460,11 @@ mod native {
                     mapping: None,
                     length: query.Length,
                     flags: volinfo::flags(&(*v).params),
+                    max_component: u16::from_le_bytes([
+                        (*v).params.bytes()[6],
+                        (*v).params.bytes()[7],
+                    ]),
+                    query_length: LIMIT,
                     retry: false,
                 })
             })();
@@ -377,6 +501,66 @@ mod tests {
             single: false,
             ea: false,
         }
+    }
+    #[test]
+    fn filename_lookup_forwards_exact_pattern_only_when_supported() {
+        let mut c = Cursor::new();
+        c.restart(Some(&[b'f' as u16, b'o' as u16, b'o' as u16]))
+            .unwrap();
+        assert_eq!(c.forwarded_pattern(0), (false, false));
+        assert_eq!(c.forwarded_pattern(1 << 13), (true, true));
+        c.restart(Some(&[b'f' as u16, b'*' as u16])).unwrap();
+        assert_eq!(c.forwarded_pattern(1 << 13), (false, false));
+        assert_eq!(c.forwarded_pattern(1 << 11), (true, false));
+        c.restart(Some(&[b'*' as u16])).unwrap();
+        assert_eq!(c.forwarded_pattern(1 << 11), (false, false));
+        assert_eq!(backend_query_length(true, 255), 616);
+        assert_eq!(backend_query_length(false, 255), 65536);
+        assert_eq!(backend_query_length(true, u16::MAX), 65536);
+    }
+    #[test]
+    fn query_format_and_buffer_are_validated_before_enumeration() {
+        assert_eq!(validate_query(12, 12), Err(BUFFER_TOO_SMALL));
+        assert_eq!(validate_query(12, 13), Ok(()));
+        assert_eq!(validate_query(37, 104), Err(BUFFER_TOO_SMALL));
+        assert_eq!(validate_query(37, 105), Ok(()));
+        assert_eq!(validate_query(99, 1024), Err(Status(0xc0000003)));
+    }
+    #[test]
+    fn index_marker_retains_pattern_and_restart_clears_match_state() {
+        let mut c = Cursor::new();
+        c.configure(Some(&[b'a' as u16, b'*' as u16]), false, false)
+            .unwrap();
+        c.matched = true;
+        c.configure(Some(&[b'z' as u16]), false, true).unwrap();
+        assert_eq!(
+            &c.pattern[..c.pattern_len as usize],
+            &[b'a' as u16, b'*' as u16]
+        );
+        assert_eq!(&c.marker[..c.marker_len as usize], &[b'z' as u16]);
+        assert!(!c.matched);
+        c.configure(Some(&[]), true, false).unwrap();
+        assert_eq!(
+            &c.pattern[..c.pattern_len as usize],
+            &[b'a' as u16, b'*' as u16]
+        );
+        assert_eq!(c.marker_len, 0);
+    }
+    #[test]
+    fn wildcard_expression_uses_open_case_mode() {
+        let mut c = Cursor::new();
+        let pattern = [b'a' as u16, b'*' as u16, 0x00e9];
+        let mut result = [0u16; 256];
+        let uppercase = |ch| match ch {
+            0x61 => 0x41,
+            0xe9 => 0xc9,
+            _ => ch,
+        };
+        let n = expression_copy(&pattern, !c.case_sensitive, uppercase, &mut result);
+        assert_eq!(&result[..n], &[0x41, 0x2a, 0xc9]);
+        c.set_case_sensitive(true);
+        let n = expression_copy(&pattern, !c.case_sensitive, uppercase, &mut result);
+        assert_eq!(&result[..n], &pattern);
     }
     #[test]
     fn filtered_pages_do_not_turn_first_miss_into_no_more_files() {

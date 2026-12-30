@@ -610,6 +610,8 @@ pub fn copy_file_information(
         14 => 8,
         34 => 56,
         35 => 8,
+        68 => 72,
+        70 => 96,
         _ => return Err(INVALID_PARAMETER),
     };
     if out.len() < size {
@@ -658,6 +660,18 @@ pub fn copy_file_information(
         35 => {
             p32(out, 0, attr);
             p32(out, 4, info.reparse_tag);
+        }
+        68 | 70 => {
+            p64(out, 0, state.index_number);
+            p64(out, 8, info.creation_time);
+            p64(out, 16, info.last_access_time);
+            p64(out, 24, info.last_write_time);
+            p64(out, 32, info.change_time);
+            p64(out, 40, info.allocation_size);
+            p64(out, 48, info.file_size);
+            p32(out, 56, attr);
+            p32(out, 60, info.reparse_tag);
+            p32(out, 64, 1);
         }
         _ => unreachable!(),
     }
@@ -753,6 +767,7 @@ pub fn copy_volume_information(
 pub struct EaEntries<'a> {
     rest: &'a [u8],
     done: bool,
+    provider: bool,
 }
 pub struct EaEntry<'a> {
     pub flags: u8,
@@ -764,7 +779,19 @@ impl<'a> EaEntries<'a> {
         Self {
             rest: buf,
             done: false,
+            provider: false,
         }
+    }
+    /// FspFileSystemAddEa can leave the final aligned record size in
+    /// NextEntryOffset when replying, even without trailing padding.
+    pub fn from_provider(buf: &'a [u8]) -> Self {
+        Self {
+            provider: true,
+            ..Self::new(buf)
+        }
+    }
+    pub fn remaining(&self) -> usize {
+        self.rest.len()
     }
     pub fn next_entry(&mut self) -> Result<Option<EaEntry<'a>>, Status> {
         if self.done || self.rest.is_empty() {
@@ -778,9 +805,11 @@ impl<'a> EaEntries<'a> {
         let name_len = self.rest[5] as usize;
         let value_len = u16at(self.rest, 6) as usize;
         let end = 8 + name_len + 1 + value_len;
+        let last = next == 0
+            || (self.provider && next >= self.rest.len() && next == end.next_multiple_of(4));
         if end > self.rest.len()
             || self.rest[8 + name_len] != 0
-            || (next != 0 && (!next.is_multiple_of(4) || next < end || next >= self.rest.len()))
+            || (!last && (!next.is_multiple_of(4) || next < end || next >= self.rest.len()))
         {
             self.done = true;
             return Err(INTERNAL_ERROR);
@@ -790,7 +819,7 @@ impl<'a> EaEntries<'a> {
             name: &self.rest[8..8 + name_len],
             value: &self.rest[9 + name_len..end],
         };
-        if next == 0 {
+        if last {
             self.done = true;
             self.rest = &[];
         } else {
@@ -1022,7 +1051,7 @@ pub fn copy_ea_index(
             index,
         ));
     }
-    let mut it = EaEntries::new(input);
+    let mut it = EaEntries::from_provider(input);
     let mut current = 1u32;
     while current < index {
         if it.next_entry()?.is_none() {

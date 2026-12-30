@@ -17,8 +17,40 @@ I test in an isolated Windows 11 x64 Hyper-V guest with the stock WinFsp 2.2 use
 .\test-files.ps1 -ExpectedDriverHash $signed -ManyHandles
 ~~~
 
-4. For the separate MEMFS cases, put [test-compat.ps1](reference/test-compat.ps1) next to the compiled `winfsp-tests-x64.exe`. Run `.\test-compat.ps1 -ExpectedDriverHash $signed -ExpectedTestHash $testHash` using the test binary hash from the host. Each process receives one named filesystem test. The suite does not create an SMB share or target an existing filesystem.
+4. Put [test-compat.ps1](reference/test-compat.ps1) next to the compiled `winfsp-tests-x64.exe`. Run `.\test-compat.ps1 -ExpectedDriverHash $signed -ExpectedTestHash $testHash` using the test binary hash from the host. Each process receives one named test. Add `-Extended` for 120 cases per provider, including direct volume transactions, cancellation, file execution, oplocks and Windows file-stat queries. The network tests use a local UNC provider. The file-stat test calls Windows APIs without starting WSL. Each process has a two-minute timeout. Check the per-case results because an upstream assertion failure can still return exit code zero.
 5. Save the run logs outside the guest, check for unexpected restarts and bugchecks and restore the original driver path. Remove temporary test certificates and their key. Restore the original test signing and Secure Boot settings, reboot and verify the stock service path and running state. Keep all other guest changes.
+
+6. To compare against stock, use the same client after restoration. Verify the original service, record its signed driver hash in `$stockHash` and run the following in the same guest. The runner checks the running side-by-side service, Secure Boot, test signing and both file hashes. Keep failures visible in both result sets.
+
+~~~powershell
+.\test-compat.ps1 -StockReference -Extended -ExpectedDriverHash $stockHash -ExpectedTestHash $testHash
+~~~
+
+## Expanded x64 run on 31 December 2026
+
+| File | SHA-256 |
+| --- | --- |
+| Unsigned Rust image | `FD97E67356416B409D6D740886F3CAFFD3ED9A75B36C685B07822C6E43049C17` |
+| Guest-signed image | `4C8A034C91D24C38FF36A2D4124AB6CDCA6C468D20346FCEF508DF6807BFF79A` |
+| User-mode client | `9FE334379A2F38C514F292C2164EF05191723D6C6CF9E00387D44EED3A7E28F9` |
+| Stock WinFsp reference | `1B4A44A8F84578FEE2A0968B0489D470707D758DD44580661F6C3466854BB1D1` |
+
+I expanded the suite from 28 to 120 cases per provider. I used 118 upstream cases and two additional checks for Linux extended attributes and an exclusive batch oplock. The build adds diagnostics to a private copy of the timeout test and leaves its assertions intact.
+
+I repeated all five VHDX workloads listed below on this image. Final sizes, file counts and check counts matched the earlier table. All 60 SHA-256 digests matched after reattachment, including 16 files on the VHDX that grew to 4,433,379,328 bytes. All 18 VHDX and two direct-file checks reported zero orphaned chunks. The direct test also passed with 4,100 simultaneous open files, 800 Unicode entries, byte-range locking and a persistent DACL update.
+
+The guest stayed on the same boot through the Rust tests. No new minidump appeared. I restored the original service path, removed temporary keys, shut down normally and verified Secure Boot on, test signing off and stock WinFsp running. I did not revert a checkpoint.
+
+I compared each case by provider and test name. All 240 pass/fail outcomes matched. All six extra Rust mixed I/O runs passed.
+
+| Provider | Rust passed | Stock passed | Different outcomes |
+| --- | ---: | ---: | ---: |
+| Disk | 120/120 | 120/120 | 0 |
+| Local UNC | 119/120 | 119/120 | 0 |
+
+The single shared failure was `Network-timeout_transact_test`. The test closed the volume while an open was outstanding and expected Windows error 995 (operation aborted). The opening thread returned error 53 (network path not found) in both full runs, two additional Rust trials and three additional stock trials. Pending-request timeout passed on both. I kept the original assertion and the runner's failure status. This comparison establishes matching outcomes for this suite on this guest. It cannot establish equivalence for every workload.
+
+Earlier expanded runs exposed several issues. An exact filename query enumerated the directory repeatedly and exceeded the two-minute limit. Passing supported filename queries directly to the provider brought the same test down to a few seconds. A batch oplock break also timed out because cleanup waited for the volume rename lock held by the opening thread. Cleanup now uses the file resource and context-table lock. The final run passed both tests, as well as the rename, deletion, stream overwrite, EA, symlink, execution and notification regressions.
 
 ## Retest after the cache and network fixes
 
@@ -68,7 +100,7 @@ I tested unsigned image `181700E79EDD14BD03383C66E2C531BEE5C768FA6DC6911B1CC44BD
 
 The direct file test stopped at a PowerShell map-name conversion error. The combined MEMFS run reported assertion failures in create, related opens, sharing, attributes, file and volume information and security. The security update test timed out. PowerShell also lost some process exit codes, so the original pass count is unreliable. Normal shutdown took over five minutes. The guest returned to Secure Boot on, test signing off and the original WinFsp service running without a forced power-off.
 
-The revised runner passes a null map name explicitly, captures both output streams and the process exit code, and checks the completion marker. It runs each named case twice by default. Use `-Provider Disk` or `-Provider Network` to isolate a provider. The build script adds provider selection to a private copy of the upstream test runner under the ignored build directory. The test bodies are unchanged.
+The revised runner passes a null map name explicitly, captures both output streams and the process exit code, and checks the completion marker. It runs each named case twice by default. Use `-Provider Disk` or `-Provider Network` to isolate a provider. The build script adds provider selection and timeout diagnostics to private copies under the ignored build directory. The upstream assertions are unchanged. Two additional [user-mode regression cases](reference/compat-extra.c) verify Linux metadata round trips and an exclusive batch oplock break. They only link into the client executable.
 
 ## Mixed I/O failure and correction
 

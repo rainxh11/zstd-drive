@@ -25,7 +25,6 @@ const MAX_DEV: usize = 4096;
 const STATUS_INVALID_BUFFER_SIZE: Status = Status(0xc0000206);
 const IO_REPARSE_DATA_INVALID: Status = Status(0xc0000278);
 const ACCESS_DENIED: Status = Status(0xc0000022);
-const OPLOCK_NOT_SUPPORTED: Status = Status(0xc00000bb);
 
 #[repr(C)]
 struct CpuStats {
@@ -142,6 +141,9 @@ impl Statistics {
 
 const KIND_FS: u32 = 15;
 const KIND_DEVICE: u32 = 16;
+fn set_fs_target(request: &mut [u8], offset: u16) {
+    request[40..42].copy_from_slice(&offset.to_le_bytes());
+}
 #[allow(clippy::too_many_arguments)] // Wire record fields have independent ABI positions.
 fn encode_control(
     out: &mut [u8],
@@ -207,6 +209,7 @@ struct Control {
     kind: u32,
     input_len: usize,
     output_len: usize,
+    target_on_filesystem: u16,
     write: bool,
 }
 // SAFETY: the node resource and transport volume reference outlive the IRP,
@@ -239,7 +242,7 @@ unsafe impl transport::Operation for Control {
             } else {
                 &[]
             };
-            encode_control(
+            let len = encode_control(
                 out,
                 hint,
                 self.kind,
@@ -248,7 +251,11 @@ unsafe impl transport::Operation for Control {
                 name,
                 input,
                 self.output_len as u32,
-            )
+            )?;
+            if self.kind == KIND_FS {
+                set_fs_target(out, self.target_on_filesystem);
+            }
+            Ok(len)
         }
     }
     unsafe fn finish(&mut self, irp: PIRP, result: Result<&Reply<'_>, Status>) -> (Status, usize) {
@@ -400,7 +407,140 @@ unsafe fn retrieval(v: *mut volume::Volume, irp: PIRP) -> Result<(Status, usize)
         Ok((SUCCESS, result.len()))
     }
 }
+/// Extract the absolute substitute name from a validated symbolic-link buffer.
+fn absolute_link_target(data: &[u8]) -> Option<&[u8]> {
+    if data.len() < 20
+        || u32::from_le_bytes(data[..4].try_into().ok()?) != 0xa000000c
+        || u32::from_le_bytes(data[16..20].try_into().ok()?) & 1 != 0
+    {
+        return None;
+    }
+    let offset = u16::from_le_bytes(data[8..10].try_into().ok()?) as usize;
+    let length = u16::from_le_bytes(data[10..12].try_into().ok()?) as usize;
+    if !offset.is_multiple_of(2) || !length.is_multiple_of(2) {
+        return None;
+    }
+    let begin = 20usize.checked_add(offset)?;
+    let target = data.get(begin..begin.checked_add(length)?)?;
+    target.starts_with(&[92, 0]).then_some(target)
+}
+
+/// Locate the target device using the same component-by-component object
+/// manager walk as FspGetDeviceObjectPointer. Resolution failures are benign:
+/// the filesystem still receives the original reparse buffer with offset zero.
 #[cfg(not(test))]
+unsafe fn target_on_filesystem(v: *mut volume::Volume, file: PFILE_OBJECT, data: &[u8]) -> u16 {
+    let Some(target) = absolute_link_target(data) else {
+        return 0;
+    };
+    if !target.as_ptr().cast::<u16>().is_aligned() || target.len() > u16::MAX as usize {
+        return 0;
+    }
+    // SAFETY: caller owns validated resident reparse data and live file/volume.
+    unsafe {
+        let words = core::slice::from_raw_parts(target.as_ptr().cast::<u16>(), target.len() / 2);
+        let mut end = 0usize;
+        while end < words.len() {
+            while end < words.len() && words[end] == 92 {
+                end += 1;
+            }
+            while end < words.len() && words[end] != 92 {
+                end += 1;
+            }
+            let mut name = UNICODE_STRING {
+                Length: (end * 2) as u16,
+                MaximumLength: target.len() as u16,
+                Buffer: words.as_ptr().cast_mut(),
+            };
+            let mut target_file: PFILE_OBJECT = ptr::null_mut();
+            let mut target_device: PDEVICE_OBJECT = ptr::null_mut();
+            if IoGetDeviceObjectPointer(
+                &mut name,
+                FILE_READ_DATA,
+                &mut target_file,
+                &mut target_device,
+            ) >= 0
+            {
+                let mut result = 0;
+                if end < words.len() && IoGetRelatedDeviceObject(file) == target_device {
+                    if !(*v).network {
+                        result = (end * 2) as u16;
+                    } else {
+                        let mut target_id = 0u32;
+                        let mut size = mem::size_of::<u32>() as u32;
+                        let status = FsRtlMupGetProviderInfoFromFileObject(
+                            target_file,
+                            1,
+                            ptr::addr_of_mut!(target_id).cast(),
+                            &mut size,
+                        );
+                        if status >= 0 {
+                            let mut source_id = 0u32;
+                            size = mem::size_of::<u32>() as u32;
+                            if FsRtlMupGetProviderInfoFromFileObject(
+                                file,
+                                1,
+                                ptr::addr_of_mut!(source_id).cast(),
+                                &mut size,
+                            ) >= 0
+                                && source_id == target_id
+                            {
+                                result = (end * 2) as u16;
+                            }
+                        } else {
+                            let params = (*v).params.bytes();
+                            let mut prefix = [0u16; 192];
+                            let mut n = 0;
+                            for pair in params[40..424].as_chunks::<2>().0 {
+                                let c = u16::from_le_bytes(*pair);
+                                if c == 0 {
+                                    break;
+                                }
+                                prefix[n] = c;
+                                n += 1;
+                            }
+                            if n != 0 && end + n < words.len() {
+                                let a = UNICODE_STRING {
+                                    Length: (n * 2) as u16,
+                                    MaximumLength: (n * 2) as u16,
+                                    Buffer: prefix.as_mut_ptr(),
+                                };
+                                let b = UNICODE_STRING {
+                                    Length: (n * 2) as u16,
+                                    MaximumLength: (n * 2) as u16,
+                                    Buffer: words.as_ptr().add(end).cast_mut(),
+                                };
+                                if RtlEqualUnicodeString(&a, &b, 1) != 0 {
+                                    result = ((end + n) * 2) as u16;
+                                }
+                            }
+                        }
+                    }
+                }
+                ObfDereferenceObject(target_file.cast());
+                return result;
+            }
+            let mut attrs = OBJECT_ATTRIBUTES {
+                Length: mem::size_of::<OBJECT_ATTRIBUTES>() as u32,
+                RootDirectory: ptr::null_mut(),
+                ObjectName: &mut name,
+                Attributes: 0x200,
+                SecurityDescriptor: ptr::null_mut(),
+                SecurityQualityOfService: ptr::null_mut(),
+            };
+            let mut handle = ptr::null_mut();
+            if ZwOpenDirectoryObject(&mut handle, 0, &mut attrs) < 0
+                && ZwOpenSymbolicLinkObject(&mut handle, 0, &mut attrs) < 0
+            {
+                break;
+            }
+            ZwClose(handle);
+        }
+    }
+    0
+}
+#[cfg(not(test))]
+#[allow(clippy::too_many_arguments)]
 unsafe fn post_control(
     v: *mut volume::Volume,
     dev: PDEVICE_OBJECT,
@@ -409,6 +549,7 @@ unsafe fn post_control(
     kind: u32,
     input_len: usize,
     output_len: usize,
+    target_on_filesystem: u16,
 ) -> Result<(Status, usize), Status> {
     // SAFETY: caller validated method, stack lengths and access before posting.
     unsafe {
@@ -430,6 +571,7 @@ unsafe fn post_control(
             kind,
             input_len,
             output_len,
+            target_on_filesystem,
             write: kind == KIND_FS && code != FSCTL_GET_REPARSE,
         };
         resources::set_owner(node, resources::FULL, irp.cast());
@@ -484,7 +626,7 @@ pub unsafe fn handle(
             if (input != 0 || output != 0) && (*irp).AssociatedIrp.SystemBuffer.is_null() {
                 return Err(INVALID_PARAMETER);
             }
-            return post_control(v, dev, irp, code, KIND_DEVICE, input, output);
+            return post_control(v, dev, irp, code, KIND_DEVICE, input, output, 0);
         }
         if major != 13 || (*sp).MinorFunction != 0 {
             return Err(INVALID_DEVICE_REQUEST);
@@ -530,7 +672,8 @@ pub unsafe fn handle(
                 if crate::volinfo::flags(&(*v).params) & (1 << 4) == 0 {
                     return Err(INVALID_DEVICE_REQUEST);
                 }
-                let (_file, node, desc) = file_node(irp)?;
+                let (file, node, desc) = file_node(irp)?;
+                let mut target_offset = 0;
                 let buf = (*irp).AssociatedIrp.SystemBuffer.cast::<u8>();
                 if code == FSCTL_GET_REPARSE {
                     if input != 0 {
@@ -576,12 +719,8 @@ pub unsafe fn handle(
                         if st < 0 {
                             return Err(Status(st as u32));
                         }
-                        if tag == 0xa000000c
-                            && (input < 20
-                                || u32::from_le_bytes(data[16..20].try_into().unwrap()) & 1 == 0)
-                        {
-                            // Absolute target rewriting requires native device/name resolution.
-                            return Err(OPLOCK_NOT_SUPPORTED);
+                        if tag == 0xa000000c {
+                            target_offset = target_on_filesystem(v, file, data);
                         }
                     } else {
                         if !matches!(input, 8 | 24)
@@ -597,7 +736,7 @@ pub unsafe fn handle(
                         }
                     }
                 }
-                post_control(v, dev, irp, code, KIND_FS, input, output)
+                post_control(v, dev, irp, code, KIND_FS, input, output, target_offset)
             }
             _ => Err(INVALID_DEVICE_REQUEST),
         }
@@ -1300,6 +1439,15 @@ unsafe extern "C" fn external_notify_worker(_: PDEVICE_OBJECT, context: PVOID) {
         IoFreeWorkItem(item);
     }
 }
+fn validate_notify_input(length: u32, is_null: bool) -> Result<(), Status> {
+    if length > 0x7fff_ffff {
+        Err(INVALID_PARAMETER)
+    } else if length != 0 && is_null {
+        Err(Status(0xc0000005))
+    } else {
+        Ok(())
+    }
+}
 /// Schedule a copied external notification batch on a worker. Zero length
 /// starts a shared rename session; a short record closes one session.
 /// # Safety
@@ -1315,9 +1463,10 @@ pub unsafe fn external_notify(
 ) -> Result<(), Status> {
     // SAFETY: caller protects input, volume and device during capture.
     unsafe {
-        if v.is_null() || dev.is_null() || length > 0x7fff_ffff {
+        if v.is_null() || dev.is_null() {
             return Err(INVALID_PARAMETER);
         }
+        validate_notify_input(length, input.is_null())?;
         let q = ptr::addr_of_mut!((*v).queue).cast();
         if !crate::queue::begin_dispatch(q) {
             return Err(CANCELLED);
@@ -1325,9 +1474,6 @@ pub unsafe fn external_notify(
         let result = (|| {
             if length == 0 {
                 return begin_notify_session((*v).notify_session.as_mut_ptr());
-            }
-            if input.is_null() {
-                return Err(INVALID_PARAMETER);
             }
             if requestor_mode != 0 {
                 crate::seh::guarded::ProbeForRead(input, length as u64, 1)
@@ -1373,6 +1519,55 @@ pub unsafe fn external_notify(
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn notify_null_input_reports_access_violation_with_size_bounds() {
+        assert_eq!(validate_notify_input(0, true), Ok(()));
+        assert_eq!(validate_notify_input(1, true), Err(Status(0xc0000005)));
+        assert_eq!(
+            validate_notify_input(0x7fff_ffff, true),
+            Err(Status(0xc0000005))
+        );
+        assert_eq!(
+            validate_notify_input(0x8000_0000, true),
+            Err(INVALID_PARAMETER)
+        );
+        assert_eq!(
+            validate_notify_input(u32::MAX, true),
+            Err(INVALID_PARAMETER)
+        );
+        assert_eq!(validate_notify_input(1, false), Ok(()));
+    }
+    #[test]
+    fn absolute_symbolic_link_payload_is_forwarded_unchanged() {
+        let mut payload = [0u8; 30];
+        payload[..4].copy_from_slice(&0xa000000cu32.to_le_bytes());
+        payload[4..6].copy_from_slice(&22u16.to_le_bytes());
+        payload[10..12].copy_from_slice(&10u16.to_le_bytes());
+        payload[20..].copy_from_slice(b"\\\0X\0:\0\\\0f\0");
+        assert_eq!(absolute_link_target(&payload), Some(&payload[20..]));
+        let mut relative = payload;
+        relative[16] = 1;
+        assert_eq!(absolute_link_target(&relative), None);
+        let mut malformed = payload;
+        malformed[8] = 1;
+        assert_eq!(absolute_link_target(&malformed), None);
+        let mut output = [0u8; 256];
+        let name = [92, 0, 108, 0, 0, 0];
+        let n = encode_control(
+            &mut output,
+            NonZeroU64::MIN,
+            KIND_FS,
+            (1, 2),
+            FSCTL_SET_REPARSE,
+            &name,
+            &payload,
+            0,
+        )
+        .unwrap();
+        assert_eq!(&output[wire::REQUEST + name.len()..n], &payload);
+        set_fs_target(&mut output[..n], 38);
+        assert_eq!(&output[40..42], &38u16.to_le_bytes());
+    }
     #[test]
     fn control_records_keep_name_and_payload_offsets_distinct() {
         let mut out = [0u8; 256];
@@ -1459,6 +1654,5 @@ mod tests {
         assert_eq!(STATUS_INVALID_BUFFER_SIZE.0, 0xc0000206);
         assert_eq!(IO_REPARSE_DATA_INVALID.0, 0xc0000278);
         assert_eq!(ACCESS_DENIED.0, 0xc0000022);
-        assert_eq!(OPLOCK_NOT_SUPPORTED.0, 0xc00000bb);
     }
 }

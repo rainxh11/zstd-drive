@@ -4,6 +4,20 @@ use winfsp_driver::{
     status::*,
 };
 const INVALID_NAME: Status = Status(0xc0000033);
+const MAX_SHARING_BREAKS: u8 = 64;
+
+fn can_retry_sharing(breaks: u8, same_as_previous: bool) -> bool {
+    breaks < MAX_SHARING_BREAKS && !same_as_previous
+}
+
+// A share-break retry reuses the already resolved parent directory.
+fn target_parent(path: &[u16], flags: u8, resolved: bool) -> Result<Option<usize>, Status> {
+    if resolved || flags & crate::wdk::SL_OPEN_TARGET_DIRECTORY as u8 == 0 {
+        return Ok(None);
+    }
+    let last = path.iter().rposition(|&ch| ch == 92).ok_or(INVALID_NAME)?;
+    Ok(Some(last.max(1)))
+}
 
 fn layout(
     path: &[u16],
@@ -135,7 +149,7 @@ mod native {
     }
     impl Pool {
         fn new(n: usize) -> Result<Self, Status> {
-            if !(1..=wire::REQUEST_MAX).contains(&n) {
+            if !(1..=wire::RESPONSE_MAX).contains(&n) {
                 return Err(INVALID_PARAMETER);
             }
             // SAFETY: fixed tag, zeroed nonpaged allocation, freed once on Drop.
@@ -375,54 +389,83 @@ mod native {
         // SAFETY: publication starts with the candidate locked and initialized.
         // On a race, switch to the reference returned by lookup.
         unsafe {
-            let candidate = file::allocate_file_node(v, device, path)?;
-            let table = ptr::addr_of_mut!((*v).files).cast();
-            if let Some(main) = main
-                && let Err(s) = file::link_named_stream(candidate, main)
-            {
-                file::free_file_node(candidate);
-                return Err(s);
-            }
-            let node = candidate.cast::<resources::NativeFileNode>().as_ptr();
-            if !resources::acquire(node, FULL, true, true) {
-                file::free_file_node(candidate);
-                return Err(INSUFFICIENT_RESOURCES);
-            }
-            let mut grant = Grant {
-                owner: candidate,
-                descriptor: None,
-                volume: v,
-                irp,
-                inserted: false,
-                attached: false,
-                handed: false,
-                provisional: false,
-                atomic_oplock: false,
-            };
-            match file::publish_candidate(table, ptr::addr_of!((*candidate.as_ptr()).name), node)? {
-                PublishedNode::Inserted => grant.inserted = true,
-                PublishedNode::Existing(other) => {
-                    drop(grant);
-                    if !resources::acquire(other.as_ptr(), FULL, true, true) {
-                        if resources::dereference(other.as_ptr()) {
-                            file::free_file_node(other.cast());
-                        }
-                        return Err(INSUFFICIENT_RESOURCES);
-                    }
-                    grant = Grant {
-                        owner: other.cast(),
-                        descriptor: None,
-                        volume: v,
-                        irp,
-                        inserted: false,
-                        attached: false,
-                        handed: false,
-                        provisional: false,
-                        atomic_oplock: false,
-                    };
+            loop {
+                if (*irp).Cancel != 0 {
+                    return Err(CANCELLED);
                 }
+                let candidate = file::allocate_file_node(v, device, path)?;
+                let table = ptr::addr_of_mut!((*v).files).cast();
+                if let Some(main) = main
+                    && let Err(s) = file::link_named_stream(candidate, main)
+                {
+                    file::free_file_node(candidate);
+                    return Err(s);
+                }
+                let node = candidate.cast::<resources::NativeFileNode>().as_ptr();
+                if !resources::acquire(node, FULL, true, true) {
+                    file::free_file_node(candidate);
+                    return Err(INSUFFICIENT_RESOURCES);
+                }
+                let mut grant = Grant {
+                    owner: candidate,
+                    descriptor: None,
+                    volume: v,
+                    irp,
+                    inserted: false,
+                    attached: false,
+                    handed: false,
+                    provisional: false,
+                    atomic_oplock: false,
+                };
+                match file::publish_candidate(
+                    table,
+                    ptr::addr_of!((*candidate.as_ptr()).name),
+                    node,
+                ) {
+                    Ok(PublishedNode::Inserted) => grant.inserted = true,
+                    Ok(PublishedNode::Existing(other)) => {
+                        drop(grant);
+                        if !resources::acquire(other.as_ptr(), FULL, true, true) {
+                            if resources::dereference(other.as_ptr()) {
+                                file::free_file_node(other.cast());
+                            }
+                            return Err(INSUFFICIENT_RESOURCES);
+                        }
+                        // The last close may have detached this entry after lookup
+                        // but before we acquired its main resource. Retry with a
+                        // new candidate while the referenced old node stays live.
+                        let present =
+                            resources::with_context_state(table, other.as_ptr(), |state| {
+                                state.indexed
+                            })
+                            .unwrap_or(false);
+                        if !present {
+                            resources::release(other.as_ptr(), FULL);
+                            if resources::dereference(other.as_ptr()) {
+                                file::free_file_node(other.cast());
+                            }
+                            continue;
+                        }
+                        grant = Grant {
+                            owner: other.cast(),
+                            descriptor: None,
+                            volume: v,
+                            irp,
+                            inserted: false,
+                            attached: false,
+                            handed: false,
+                            provisional: false,
+                            atomic_oplock: false,
+                        };
+                    }
+                    Err(Status(0xc000022d)) => {
+                        drop(grant);
+                        continue;
+                    }
+                    Err(s) => return Err(s),
+                }
+                return Ok(grant);
             }
-            Ok(grant)
         }
     }
 
@@ -442,12 +485,92 @@ mod native {
         grant: Option<Grant>,
         original: Option<usize>,
         waiting: PKEVENT,
+        sharing_wait: bool,
+        saved_reply: Option<Pool>,
+        last_break: Option<resources::RenameOplock>,
+        sharing_breaks: u8,
+        sharing_retry: bool,
+        path_final: bool,
         failure: Option<Status>,
         again: bool,
         main: Option<file::MainFileOpenResult>,
         _rename: Option<crate::fsctl::RenameGrant>,
     }
     impl Create {
+        unsafe fn break_sharing_oplock(
+            &mut self,
+            irp: PIRP,
+            reply: &Reply<'_>,
+            grant: Grant,
+            open: nodes::Open,
+        ) -> Result<usize, Status> {
+            // SAFETY: the grant protects the node and its main resource. The
+            // returned oplock owns a reference independent of the grant.
+            unsafe {
+                let table = (*self.volume).files.as_mut_ptr();
+                let node = grant.owner.cast::<resources::NativeFileNode>().as_ptr();
+                let options = (*dispatch::stack(irp)).Parameters.Create.Options;
+                let candidate = resources::find_create_oplock(
+                    table,
+                    node,
+                    open,
+                    options & FILE_COMPLETE_IF_OPLOCKED != 0,
+                )?
+                .ok_or(nodes::SHARING_VIOLATION)?;
+                let repeated = self
+                    .last_break
+                    .as_ref()
+                    .is_some_and(|last| last.same_node(&candidate));
+                if !can_retry_sharing(self.sharing_breaks, repeated) {
+                    return Err(nodes::SHARING_VIOLATION);
+                }
+                let n = reply.frame().len().next_multiple_of(8);
+                let saved = Pool::new(n)?;
+                ptr::copy_nonoverlapping(reply.frame().as_ptr(), saved.ptr, reply.frame().len());
+                self.saved_reply = Some(saved);
+                self.sharing_breaks += 1;
+                // The oplock holder must be able to clean up while we wait.
+                drop(grant);
+                let event =
+                    ExAllocatePool2(0x40, size_of::<ResumeGate>() as u64, TAG).cast::<KEVENT>();
+                if event.is_null() {
+                    return Err(INSUFFICIENT_RESOURCES);
+                }
+                KeInitializeEvent(event, _EVENT_TYPE_NotificationEvent, 0);
+                (*event.cast::<ResumeGate>()).header =
+                    dispatch::slot(irp).read().map_addr(|v| v & !15);
+                let result = candidate.begin_create(
+                    self.volume,
+                    self.device,
+                    irp,
+                    event.cast(),
+                    resume_open,
+                );
+                self.last_break = Some(candidate);
+                match result {
+                    Ok(resources::AsyncOplockResult::Pending) => {
+                        self.sharing_wait = true;
+                        self.waiting = event;
+                        Ok(0)
+                    }
+                    other => {
+                        ExFreePoolWithTag(event.cast(), TAG);
+                        match other {
+                            Ok(resources::AsyncOplockResult::Ready(0)) => {
+                                if (*irp).Cancel != 0 {
+                                    return Err(CANCELLED);
+                                }
+                                self.saved_reply = None;
+                                self.sharing_retry = true;
+                                Ok(0)
+                            }
+                            _ => Err(nodes::SHARING_VIOLATION),
+                        }
+                    }
+                }
+            }
+        }
+
         unsafe fn prepare(
             &mut self,
             irp: PIRP,
@@ -548,7 +671,9 @@ mod native {
                     info_timeout_infinite: infinite,
                 };
                 file::attach_open(irp, dispatch::stack(irp), opened, objects)?;
-                if infinite && !opened.disable_cache && !(*node).is_directory {
+                if (*(*dispatch::stack(irp)).FileObject).Flags & FO_CACHE_SUPPORTED != 0
+                    && !(*node).is_directory
+                {
                     (*node).fast_cache_ready = true;
                 }
                 g.provisional = true;
@@ -655,6 +780,17 @@ mod native {
             }
         }
         unsafe fn process(&mut self, irp: PIRP, reply: &Reply<'_>) -> Result<usize, Status> {
+            loop {
+                self.sharing_retry = false;
+                // SAFETY: caller retains the packet and reply throughout each
+                // attempt; a synchronous break relinquishes the prior grant.
+                let result = unsafe { self.process_once(irp, reply) };
+                if !self.sharing_retry {
+                    return result;
+                }
+            }
+        }
+        unsafe fn process_once(&mut self, irp: PIRP, reply: &Reply<'_>) -> Result<usize, Status> {
             // SAFETY: exclusive dequeued create, common full grant across overwrite.
             unsafe {
                 let table = ptr::addr_of_mut!((*self.volume).files).cast();
@@ -666,17 +802,25 @@ mod native {
                     if !r.status.success() {
                         return Err(r.status);
                     }
-                    let node = self
+                    let node: *mut resources::NativeFileNode = self
                         .grant
                         .as_ref()
                         .ok_or(INTERNAL_ERROR)?
                         .owner
                         .cast()
                         .as_ptr();
-                    file::complete_native_metadata(
+                    if self.stream == 0 {
+                        let owner = node.cast::<OwnedFileNode>();
+                        resources::overwrite_open_streams(table, ptr::addr_of!((*owner).name));
+                        if ea {
+                            (*node).ea_generation = (*node).ea_generation.wrapping_add(1);
+                        }
+                    }
+                    let file_object = (*dispatch::stack(irp)).FileObject;
+                    let (_, sizes) = file::complete_native_metadata(
                         table,
                         node,
-                        ptr::null_mut(),
+                        file_object,
                         &r,
                         ops::FileCompletion::Overwrite,
                         unit,
@@ -684,6 +828,45 @@ mod native {
                         self.stream == 0,
                         ea,
                     )?;
+                    if let Some(file::NativeSizeUpdate::CacheRecoveryRequired(_)) = sizes {
+                        // As in FspFileNodeSetFileInfo, stop and purge caching
+                        // when CcSetFileSizes raises after the overwrite.
+                        let sections = (*file_object).SectionObjectPointer;
+                        if !sections.is_null() {
+                            let mut io: IO_STATUS_BLOCK = core::mem::zeroed();
+                            let _ = crate::seh::guarded::CcFlushCache(
+                                sections,
+                                ptr::null_mut(),
+                                0,
+                                &mut io,
+                            );
+                            crate::seh::guarded::CcPurgeCacheSection(
+                                sections,
+                                ptr::null_mut(),
+                                0,
+                                1,
+                            )?;
+                            if !(*sections).SharedCacheMap.is_null() {
+                                let mut event: _CACHE_UNINITIALIZE_EVENT = core::mem::zeroed();
+                                KeInitializeEvent(
+                                    ptr::addr_of_mut!(event.Event),
+                                    _EVENT_TYPE_NotificationEvent,
+                                    0,
+                                );
+                                if CcUninitializeCacheMap(file_object, ptr::null_mut(), &mut event)
+                                    != 0
+                                {
+                                    KeWaitForSingleObject(
+                                        ptr::addr_of_mut!(event.Event).cast(),
+                                        _KWAIT_REASON_Executive,
+                                        0,
+                                        0,
+                                        ptr::null_mut(),
+                                    );
+                                }
+                            }
+                        }
+                    }
                     return self.commit();
                 }
                 let r = reply.response(ops::CREATE)?;
@@ -698,19 +881,14 @@ mod native {
                 if self.trailing && !is_dir {
                     return Err(Status(0xc0000103));
                 }
-                if (*sp).Flags & SL_OPEN_TARGET_DIRECTORY as u8 != 0 {
-                    let original =
-                        slice::from_raw_parts(self.path.ptr.cast::<u16>(), self.path.n / 2 - 1);
-                    let last = original
-                        .iter()
-                        .rposition(|&ch| ch == 92)
-                        .ok_or(INVALID_NAME)?;
-                    let end = last.max(1);
+                let original =
+                    slice::from_raw_parts(self.path.ptr.cast::<u16>(), self.path.n / 2 - 1);
+                if let Some(end) = target_parent(original, (*sp).Flags, self.path_final)? {
                     self.path.ptr.cast::<u16>().add(end).write(0);
                     self.path.n = (end + 1) * 2;
                 }
                 let case_sensitive = volume_flags & 1 != 0;
-                let path = if !case_sensitive && !opened.name.is_empty() {
+                if !self.path_final && !case_sensitive && !opened.name.is_empty() {
                     let name = opened.name.strip_suffix(&[0, 0]).unwrap_or(opened.name);
                     if name.len() >= wire::REQUEST_MAX {
                         return Err(INVALID_NAME);
@@ -730,10 +908,9 @@ mod native {
                         return Err(INVALID_NAME);
                     }
                     self.path = p;
-                    slice::from_raw_parts(self.path.ptr.cast(), self.path.n / 2 - 1)
-                } else {
-                    slice::from_raw_parts(self.path.ptr.cast(), self.path.n / 2 - 1)
-                };
+                }
+                self.path_final = true;
+                let path = slice::from_raw_parts(self.path.ptr.cast(), self.path.n / 2 - 1);
                 if path.is_empty() || path[0] != 92 || path.contains(&0) {
                     return Err(INVALID_NAME);
                 }
@@ -754,7 +931,9 @@ mod native {
                     (opened.node_context, opened.handle_context),
                 )?;
                 grant.descriptor = Some(d);
-                (*d.as_ptr()).main_open = self.main.take();
+                (*d.as_ptr())
+                    .directory
+                    .set_case_sensitive(volume_flags & 1 != 0);
                 (*d.as_ptr()).granted_access = opened.granted_access;
                 let state = (*options.SecurityContext).AccessState;
                 (*d.as_ptr()).traverse_privilege = (*state).Flags & 1 != 0;
@@ -770,7 +949,13 @@ mod native {
                 };
                 let mapped =
                     MmDoesFileHaveUserWritableReferences(ptr::addr_of_mut!((*owner).sections)) != 0;
-                file::begin_owned_open(table, node, d, open, extra, mapped)?;
+                if let Err(status) = file::begin_owned_open(table, node, d, open, extra, mapped) {
+                    if status != nodes::SHARING_VIOLATION {
+                        return Err(status);
+                    }
+                    return self.break_sharing_oplock(irp, reply, grant, open);
+                }
+                (*d.as_ptr()).main_open = self.main.take();
                 file::complete_native_metadata(
                     table,
                     node,
@@ -876,7 +1061,28 @@ mod native {
             }
             // SAFETY: this is the unique completion owner with live volume.
             let resuming = !self.waiting.is_null();
-            let processed = if resuming {
+            let processed = if resuming && self.sharing_wait {
+                self.waiting = ptr::null_mut();
+                self.sharing_wait = false;
+                let status = result.err().unwrap_or(INTERNAL_ERROR);
+                // SAFETY: the suspended transport still owns the live IRP.
+                let cancelled = unsafe { (*irp).Cancel != 0 };
+                if status != SUCCESS {
+                    Err(nodes::SHARING_VIOLATION)
+                } else if cancelled {
+                    Err(CANCELLED)
+                } else {
+                    self.saved_reply
+                        .take()
+                        .ok_or(INTERNAL_ERROR)
+                        .and_then(|saved| {
+                            let (reply, _) = Reply::consume(saved.bytes())?;
+                            // SAFETY: the saved reply and original packet are live;
+                            // the prior node grant was released before the break.
+                            unsafe { self.process(irp, &reply) }
+                        })
+                }
+            } else if resuming {
                 // SAFETY: resume_open has waited for the dispatch handoff.
                 unsafe { self.resume(irp, result.err().unwrap_or(INTERNAL_ERROR)) }
             } else {
@@ -1150,8 +1356,10 @@ mod native {
                 }
                 let data = Pool::new(create.EaLength as usize)?;
                 ptr::copy_nonoverlapping(src.cast::<u8>(), data.ptr, data.n);
-                let mut entries = ops::EaEntries::new(data.bytes());
-                while entries.next_entry()?.is_some() {}
+                let buffer = core::slice::from_raw_parts_mut(data.ptr, data.n);
+                if let Err(failure) = crate::ea::validate(buffer) {
+                    return Ok(failure);
+                }
                 Some(data)
             } else {
                 atomic_ea
@@ -1181,6 +1389,12 @@ mod native {
                 grant: None,
                 original: None,
                 waiting: ptr::null_mut(),
+                sharing_wait: false,
+                saved_reply: None,
+                last_break: None,
+                sharing_breaks: 0,
+                sharing_retry: false,
+                path_final: false,
                 failure: None,
                 again: false,
             };
@@ -1225,6 +1439,15 @@ mod tests {
     extern crate std;
     use super::*;
     use std::vec::Vec;
+    #[test]
+    fn target_directory_does_not_move_up_on_share_retry() {
+        let flag = crate::wdk::SL_OPEN_TARGET_DIRECTORY as u8;
+        let path = [92, 97, 92, 98, 92, 99];
+        assert_eq!(target_parent(&path, flag, false), Ok(Some(4)));
+        assert_eq!(target_parent(&path[..4], flag, true), Ok(None));
+        assert_eq!(target_parent(&path[..2], flag, false), Ok(Some(1)));
+        assert_eq!(target_parent(&path, 0, false), Ok(None));
+    }
     #[test]
     fn normalized_stream_boundaries_and_access() {
         let table = [0xffu8; 128];
@@ -1293,5 +1516,13 @@ mod tests {
             let path: Vec<u16> = invalid.encode_utf16().collect();
             assert_eq!(layout(&path, true, 255, Names(&table)), Err(INVALID_NAME));
         }
+    }
+
+    #[test]
+    fn sharing_oplock_retry_is_bounded_and_requires_progress() {
+        assert!(can_retry_sharing(0, false));
+        assert!(can_retry_sharing(MAX_SHARING_BREAKS - 1, false));
+        assert!(!can_retry_sharing(0, true));
+        assert!(!can_retry_sharing(MAX_SHARING_BREAKS, false));
     }
 }

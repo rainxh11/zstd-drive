@@ -13,6 +13,9 @@ pub(crate) fn open_child_conflicts(handles: u32, posix: bool, all_share_delete: 
 fn exhausted_oplock_retries(same: bool, attempts: usize, limit: usize) -> bool {
     same || attempts >= limit
 }
+fn rename_flags(replace: bool, extended: bool, supplied: u32) -> u32 {
+    u32::from(replace) | if extended { supplied & (2 | 64) } else { 0 }
+}
 
 fn leaf(mut bytes: &[u8]) -> Result<&[u8], Status> {
     if !bytes.len().is_multiple_of(2) {
@@ -140,13 +143,35 @@ mod native {
             max: usize,
             prepare: bool,
         ) -> Result<Self, Status> {
-            let (flags, tail) = payload(data, extended)?;
+            let (supplied, tail) = payload(data, extended)?;
             if tail.len() / 2 > max {
                 return Err(INVALID_PARAMETER);
             }
             // SAFETY: stack and owner are referenced during this capture.
             unsafe {
-                let target = (*dispatch::stack(irp)).Parameters.SetFile.FileObject;
+                let set = (*dispatch::stack(irp)).Parameters.SetFile;
+                let flags = rename_flags(
+                    set.__bindgen_anon_1.__bindgen_anon_1.ReplaceIfExists != 0,
+                    extended,
+                    supplied,
+                );
+                if extended
+                    && crate::volinfo::flags(&(*(*owner).volume.as_ptr()).params) & (1 << 29) == 0
+                {
+                    return Err(INVALID_PARAMETER);
+                }
+                if (*owner).posix_deleted {
+                    return Err(Status(0xc0000022));
+                }
+                let old = (*owner).name;
+                if old.Length <= 2
+                    || old.Buffer.is_null()
+                    || slice::from_raw_parts(old.Buffer, old.Length as usize / 2)
+                        .contains(&(b':' as u16))
+                {
+                    return Err(INVALID_PARAMETER);
+                }
+                let target = set.FileObject;
                 let mut grant = ParentGrant(ptr::null_mut());
                 let parent = if target.is_null() {
                     let old = (*owner).name;
@@ -338,6 +363,9 @@ mod tests {
         assert_eq!(payload(&data, true), Ok((3, &b"A\0"[..])));
         assert_eq!(payload(&data, false), Ok((1, &b"A\0"[..])));
         assert_eq!(payload(&data[..21], false), Err(INVALID_PARAMETER));
+        assert_eq!(rename_flags(false, true, 0xffff), 66);
+        assert_eq!(rename_flags(true, true, 0), 1);
+        assert_eq!(rename_flags(false, false, 1), 0);
     }
     #[test]
     fn subtree_boundaries_do_not_match_sibling_prefixes() {

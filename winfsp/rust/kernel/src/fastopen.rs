@@ -167,7 +167,7 @@ pub unsafe fn query_open(
         let allowed = if !user {
             true
         } else {
-            let cache = &(*node.cast::<crate::file::OwnedFileNode>()).security_cache;
+            let cache = &(*root.cast::<crate::file::OwnedFileNode>()).security_cache;
             if cache.data.is_null() || cache.len == 0 || cache.expires == 0 || now >= cache.expires
             {
                 false
@@ -189,7 +189,20 @@ pub unsafe fn query_open(
             }
         };
         let snapshot = if allowed {
-            resources::with_referenced_state(table, node, |state| state.valid_info(now)).flatten()
+            let stream =
+                resources::with_referenced_state(table, node, |state| state.valid_info(now))
+                    .flatten();
+            if root != node {
+                let main = resources::with_referenced_state(table, root, |state| {
+                    (state.basic_expires != 0 && now < state.basic_expires).then_some(state.info)
+                })
+                .flatten();
+                stream
+                    .zip(main)
+                    .map(|(stream, main)| stream_view(stream, main))
+            } else {
+                stream
+            }
         } else {
             None
         };
@@ -232,6 +245,20 @@ pub unsafe fn query_open(
     }
 }
 
+fn stream_view(
+    mut stream: winfsp_driver::nodes::FileInfo,
+    main: winfsp_driver::nodes::FileInfo,
+) -> winfsp_driver::nodes::FileInfo {
+    stream.attributes = main.attributes & !FILE_ATTRIBUTE_DIRECTORY;
+    stream.reparse_tag = main.reparse_tag;
+    stream.creation_time = main.creation_time;
+    stream.last_access_time = main.last_access_time;
+    stream.last_write_time = main.last_write_time;
+    stream.change_time = main.change_time;
+    stream.ea_size = main.ea_size;
+    stream
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -245,5 +272,26 @@ mod tests {
             FILE_READ_ATTRIBUTES | FILE_READ_DATA,
             true
         ));
+    }
+    #[test]
+    fn stream_view_preserves_stream_size_and_uses_main_basic_information() {
+        let stream = winfsp_driver::nodes::FileInfo {
+            file_size: 7,
+            allocation_size: 4096,
+            attributes: FILE_ATTRIBUTE_NORMAL,
+            ..Default::default()
+        };
+        let main = winfsp_driver::nodes::FileInfo {
+            file_size: 200,
+            allocation_size: 8192,
+            attributes: FILE_ATTRIBUTE_DIRECTORY | FILE_ATTRIBUTE_HIDDEN,
+            last_write_time: 42,
+            ea_size: 24,
+            ..Default::default()
+        };
+        let result = stream_view(stream, main);
+        assert_eq!((result.file_size, result.allocation_size), (7, 4096));
+        assert_eq!(result.attributes, FILE_ATTRIBUTE_HIDDEN);
+        assert_eq!((result.last_write_time, result.ea_size), (42, 24));
     }
 }

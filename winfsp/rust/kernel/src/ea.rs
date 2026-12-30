@@ -5,6 +5,53 @@ use winfsp_driver::{ops::EaEntries, status::*};
 const BAD_LIST: Status = Status(0x80000014);
 const BAD_NAME: Status = Status(0x80000013);
 
+#[repr(C)]
+#[derive(Default)]
+pub struct Enumeration {
+    index: u32,
+    generation: u32,
+}
+impl Enumeration {
+    pub const fn new() -> Self {
+        Self {
+            index: 0,
+            generation: 0,
+        }
+    }
+    pub fn start(&self, index: Option<u32>, restart: bool, generation: u32) -> Result<u32, Status> {
+        if let Some(index) = index {
+            return Ok(index);
+        }
+        if restart || self.index == 0 {
+            return Ok(1);
+        }
+        if self.generation != generation {
+            return Err(Status(0xc0000053)); // STATUS_EA_CORRUPT_ERROR
+        }
+        Ok(self.index)
+    }
+    pub fn advance(&mut self, status: Status, next: u32, generation: u32) {
+        if status.success() || status == BUFFER_OVERFLOW {
+            self.index = next;
+            self.generation = generation;
+        }
+    }
+}
+
+// Report the byte offset of the offending FILE_FULL_EA_INFORMATION, including
+// alignment padding between entries. This offset is returned in IoStatus.
+fn check_names(input: &[u8], valid: impl Fn(&[u8]) -> bool) -> Result<(), (Status, usize)> {
+    let mut entries = EaEntries::new(input);
+    let mut offset = 0;
+    while let Some(entry) = entries.next_entry().map_err(|_| (BAD_LIST, offset))? {
+        if !valid(entry.name) {
+            return Err((BAD_NAME, offset));
+        }
+        offset = input.len() - entries.remaining();
+    }
+    Ok(())
+}
+
 fn take<'a>(list: &mut &'a [u8]) -> Result<&'a [u8], Status> {
     let data = *list;
     let h = data.first_chunk::<5>().ok_or(BAD_LIST)?;
@@ -55,7 +102,7 @@ fn select(
         if duplicate {
             continue;
         }
-        let mut entries = EaEntries::new(input);
+        let mut entries = EaEntries::from_provider(input);
         let mut found = None;
         while let Some(entry) = entries.next_entry()? {
             if same(entry.name, query) {
@@ -99,6 +146,28 @@ mod native {
         static NlsOemLeadByteInfo: *const *const u16;
     }
     const TAG: u32 = u32::from_le_bytes(*b"FspE");
+    fn valid_name(name: &[u8]) -> bool {
+        // SAFETY: use the kernel's stable character tables at PASSIVE_LEVEL.
+        unsafe {
+            Names(&*(*FsRtlLegalAnsiCharacterArray).cast::<[u8; 128]>()).ea(name, |c| {
+                c >= 128 && *NlsMbOemCodePageTag != 0 && *(*NlsOemLeadByteInfo).add(c as usize) != 0
+            })
+        }
+    }
+    pub fn validate(input: &mut [u8]) -> Result<(), (Status, usize)> {
+        let mut offset = 0;
+        let len = u32::try_from(input.len()).map_err(|_| (BAD_LIST, 0))?;
+        if len == 0 {
+            return Err((BAD_LIST, 0));
+        }
+        // SAFETY: callers supply an owned, captured, resident EA buffer.
+        let status =
+            unsafe { IoCheckEaBufferValidity(input.as_mut_ptr().cast(), len, &mut offset) };
+        if status < 0 {
+            return Err((Status(status as u32), offset as usize));
+        }
+        check_names(input, valid_name)
+    }
     pub struct List(*mut u8, usize);
     impl Drop for List {
         fn drop(&mut self) {
@@ -118,23 +187,10 @@ mod native {
         ) -> Result<(Status, usize), Status> {
             // SAFETY: stable WDK character tables and an owned, initialized list.
             unsafe {
-                let valid = Names(&*(*FsRtlLegalAnsiCharacterArray).cast::<[u8; 128]>());
                 let list = core::slice::from_raw_parts(self.0, self.1);
-                select(
-                    list,
-                    input,
-                    out,
-                    single,
-                    preserve,
-                    |name| {
-                        valid.ea(name, |c| {
-                            c >= 128
-                                && *NlsMbOemCodePageTag != 0
-                                && *(*NlsOemLeadByteInfo).add(c as usize) != 0
-                        })
-                    },
-                    |c| RtlUpperChar(c as i8) as u8,
-                )
+                select(list, input, out, single, preserve, valid_name, |c| {
+                    RtlUpperChar(c as i8) as u8
+                })
             }
         }
         /// # Safety
@@ -161,11 +217,43 @@ mod native {
     }
 }
 #[cfg(not(test))]
-pub use native::List;
+pub use native::{List, validate};
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn continue_requires_the_same_ea_generation() {
+        let mut cursor = Enumeration::new();
+        assert_eq!(cursor.start(None, false, 9), Ok(1));
+        cursor.advance(BUFFER_OVERFLOW, 2, 9);
+        cursor.advance(BUFFER_TOO_SMALL, 4, 10);
+        assert_eq!(cursor.start(None, false, 9), Ok(2));
+        assert_eq!(cursor.start(None, false, 10), Err(Status(0xc0000053)));
+        assert_eq!(cursor.start(None, true, 10), Ok(1));
+        assert_eq!(cursor.start(Some(3), true, 10), Ok(3));
+    }
+    #[test]
+    fn only_provider_replies_accept_an_aligned_final_stride() {
+        let mut bytes = [12, 0, 0, 0, 0, 1, 0, 0, b'X', 0];
+        assert!(EaEntries::new(&bytes).next_entry().is_err());
+        let mut provider = EaEntries::from_provider(&bytes);
+        assert_eq!(provider.next_entry().unwrap().unwrap().name, b"X");
+        assert!(provider.next_entry().unwrap().is_none());
+        bytes[0] = 24;
+        assert!(EaEntries::from_provider(&bytes).next_entry().is_err());
+    }
+    #[test]
+    fn check_entire_ea_chain_and_return_the_failing_offset() {
+        let mut entries = [
+            12, 0, 0, 0, 0, 1, 1, 0, b'a', 0, 42, 0, 0, 0, 0, 0, 128, 1, 0, 0, b'*', 0,
+        ];
+        let valid = |name: &[u8]| !name.contains(&b'*');
+        assert_eq!(check_names(&entries, valid), Err((BAD_NAME, 12)));
+        entries[20] = b'B';
+        assert_eq!(check_names(&entries, valid), Ok(()));
+        assert_eq!(check_names(&entries[..21], valid), Err((BAD_LIST, 12)));
+    }
     #[test]
     fn selected_names_deduplicate_preserve_and_fill_missing() {
         let names = [

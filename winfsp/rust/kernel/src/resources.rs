@@ -36,6 +36,8 @@ pub struct NativeFileNode {
     /// Cross-stream share counts on the main node; protected by the table lock.
     cross_share: winfsp_driver::nodes::CrossShare,
     pub file_lock: FILE_LOCK,
+    /// Successful EA modifications invalidate pending enumerations under the main resource.
+    pub ea_generation: u32,
     pub is_directory: bool,
     /// Set only under the main resource after native lock/oplock, metadata,
     /// and cache-map integration has established the fast-I/O invariants.
@@ -45,6 +47,9 @@ pub struct NativeFileNode {
     cc_flush_top: PIRP,
     cc_flush_flags: u8,
     pub create_section: bool,
+}
+fn fast_snapshot_expiration(stream: bool, expiration: u64) -> u64 {
+    if stream { 0 } else { expiration }
 }
 /// Publish a coherent metadata snapshot for fast queries. It must be refreshed
 /// or invalidated on metadata or directory changes. Delete-pending is read
@@ -64,7 +69,11 @@ pub unsafe fn publish_fast_info(
     // SAFETY: caller holds the node main resource exclusively.
     unsafe {
         (*node).fast_info = info;
-        (*node).fast_info_expiration = expiration;
+        // A stream's basic attributes and times belong to its main file.
+        // Until a snapshot covers both nodes atomically, force fast queries
+        // to use the regular path, which merges the current main metadata.
+        (*node).fast_info_expiration =
+            fast_snapshot_expiration(!(*node).main_file.is_null(), expiration);
         (*node).is_directory = directory;
     }
 }
@@ -2065,8 +2074,9 @@ unsafe fn break_oplock_async_impl(
 ///
 /// # Safety
 /// Table, main and its counted name are live and pinned. The caller holds the
-/// main file's exclusive resource and volume rename synchronization, and runs
-/// at PASSIVE_LEVEL. All table entries must contain live referenced nodes.
+/// main file's exclusive resource, which also protects its name against rename,
+/// and runs at PASSIVE_LEVEL. The table lock serializes publication, rename
+/// commits and detachment. All entries must contain live referenced nodes.
 pub unsafe fn detach_node_and_streams(
     table: *mut NativeContextTable,
     name: *const UNICODE_STRING,
@@ -2171,6 +2181,30 @@ pub unsafe fn notify_delete_pending(
 
 #[cfg(not(test))]
 const RENAME_TAG: u32 = u32::from_le_bytes(*b"FspN");
+#[derive(Debug, PartialEq, Eq)]
+enum RenameSlotState {
+    Present,
+    Detached,
+    Conflict,
+}
+fn rename_slot_state(
+    same_node: bool,
+    same_name: bool,
+    owner: bool,
+    found_elsewhere: bool,
+) -> RenameSlotState {
+    if same_node {
+        if same_name {
+            RenameSlotState::Present
+        } else {
+            RenameSlotState::Conflict
+        }
+    } else if owner || found_elsewhere {
+        RenameSlotState::Conflict
+    } else {
+        RenameSlotState::Detached
+    }
+}
 #[cfg(not(test))]
 #[repr(C)]
 struct RenameItem {
@@ -2180,6 +2214,7 @@ struct RenameItem {
     new: UNICODE_STRING,
     source: bool,
     had_handles: bool,
+    present: bool,
     held: PERESOURCE,
     removed: bool,
 }
@@ -2292,6 +2327,153 @@ impl RenameOplock {
                 )
             }
         }
+    }
+
+    /// Begin a create share-conflict break after releasing the node grant.
+    /// Create retains the shared rename grant to keep its path stable; cleanup
+    /// and close do not acquire that grant and can complete the break.
+    ///
+    /// # Safety
+    /// The caller owns the live IRP and callback context at PASSIVE_LEVEL and
+    /// holds no node or table grant. Any held rename grant must be shared.
+    pub unsafe fn begin_create(
+        &self,
+        v: *mut crate::volume::Volume,
+        device: PDEVICE_OBJECT,
+        irp: PIRP,
+        context: PVOID,
+        resume: OplockResume,
+    ) -> Result<AsyncOplockResult, winfsp_driver::status::Status> {
+        // SAFETY: create releases its node grant before beginning the break.
+        unsafe {
+            if self.handle {
+                break_handle_oplock_async(v, device, self.node, irp, context, resume)
+            } else {
+                check_oplock_async(
+                    v,
+                    device,
+                    self.node,
+                    irp,
+                    0,
+                    ptr::null_mut(),
+                    0,
+                    context,
+                    resume,
+                )
+            }
+        }
+    }
+}
+
+fn create_oplock_relevant(
+    cross: bool,
+    stream: bool,
+    is_main: bool,
+    is_target: bool,
+    is_sibling_stream: bool,
+) -> bool {
+    if !cross {
+        is_target
+    } else if stream {
+        is_main || is_target
+    } else {
+        is_main || is_sibling_stream
+    }
+}
+
+fn create_oplock_kind(
+    batch: bool,
+    handle: bool,
+    cross: bool,
+    complete_if_oplocked: bool,
+) -> Option<bool> {
+    if batch {
+        Some(false)
+    } else if handle && (cross || !complete_if_oplocked) {
+        Some(true)
+    } else {
+        None
+    }
+}
+
+#[test]
+fn create_sharing_break_selects_only_relevant_oplocks() {
+    assert!(create_oplock_relevant(false, false, false, true, false));
+    assert!(!create_oplock_relevant(false, false, true, false, false));
+    assert!(create_oplock_relevant(true, true, true, false, false));
+    assert!(create_oplock_relevant(true, true, false, true, true));
+    assert!(!create_oplock_relevant(true, true, false, false, true));
+    assert!(create_oplock_relevant(true, false, false, false, true));
+    assert_eq!(create_oplock_kind(true, true, false, true), Some(false));
+    assert_eq!(create_oplock_kind(false, true, false, true), None);
+    assert_eq!(create_oplock_kind(false, true, true, true), Some(true));
+}
+
+/// Find a batch or handle oplock that can explain a failed create share check.
+/// A cross-stream conflict searches the main file and affected streams; a
+/// regular conflict searches only the node being opened. The returned object
+/// owns a reference and may be used after dropping the caller's node grant.
+///
+/// # Safety
+/// The caller holds the node's exclusive main resource and the volume rename
+/// grant. Table and node are live and `open` is the attempted share state.
+#[cfg(not(test))]
+pub unsafe fn find_create_oplock(
+    table: *mut NativeContextTable,
+    node: *mut NativeFileNode,
+    open: winfsp_driver::nodes::Open,
+    complete_if_oplocked: bool,
+) -> Result<Option<RenameOplock>, winfsp_driver::status::Status> {
+    use winfsp_driver::status::*;
+    // SAFETY: caller holds the node grant; the table lock protects the scan,
+    // and any selected node receives an independent reference before unlock.
+    unsafe {
+        if table.is_null() || node.is_null() {
+            return Err(INVALID_PARAMETER);
+        }
+        KeEnterCriticalRegion();
+        ExAcquireResourceSharedLite(ptr::addr_of_mut!((*table).lock), 1);
+        let main = if (*node).main_file.is_null() {
+            node
+        } else {
+            (*node).main_file
+        };
+        let stream = main != node;
+        let cross = (*main).cross_share.check(stream, open).is_err();
+        let mut selected = Ok(None);
+        for i in 0..(*table).capacity {
+            let candidate = (*context_slot(table, i)).node;
+            if candidate.is_null() || (*candidate).state.handles == 0 {
+                continue;
+            }
+            let relevant = create_oplock_relevant(
+                cross,
+                stream,
+                candidate == main,
+                candidate == node,
+                (*candidate).main_file == main,
+            );
+            if !relevant {
+                continue;
+            }
+            let oplock = ptr::addr_of_mut!((*candidate).header.__bindgen_anon_1.Oplock);
+            let batch = FsRtlCurrentBatchOplock(oplock) != 0;
+            let handle = !batch && FsRtlCurrentOplockH(oplock) != 0;
+            if let Some(handle) = create_oplock_kind(batch, handle, cross, complete_if_oplocked) {
+                selected = if reference(candidate) {
+                    Ok(Some(RenameOplock {
+                        node: candidate,
+                        handle,
+                    }))
+                } else {
+                    Err(INSUFFICIENT_RESOURCES)
+                };
+                break;
+            }
+        }
+        ExReleaseResourceLite(ptr::addr_of_mut!((*table).lock));
+        KeLeaveCriticalRegion();
+        selected
     }
 }
 
@@ -2491,6 +2673,7 @@ pub unsafe fn prepare_subtree_rename(
                     new: mem::zeroed(),
                     source,
                     had_handles: (*node).state.handles != 0,
+                    present: true,
                     held: ptr::null_mut(),
                     removed: false,
                 });
@@ -2633,14 +2816,27 @@ impl RenamePlan {
             ExAcquireResourceExclusiveLite(ptr::addr_of_mut!((*self.table).lock), 1);
             let mut valid = true;
             for i in 0..self.len {
-                let item = &*self.items.add(i);
+                let item = &mut *self.items.add(i);
                 let slot = context_slot(self.table, item.index);
-                if (*slot).node != item.node
-                    || (*slot).name.Buffer != item.old.Buffer
-                    || (*slot).name.Length != item.old.Length
-                {
-                    valid = false;
-                    break;
+                let same_node = (*slot).node == item.node;
+                let same_name = same_node
+                    && (*slot).name.Buffer == item.old.Buffer
+                    && (*slot).name.Length == item.old.Length;
+                let found_elsewhere = !same_node
+                    && (0..(*self.table).capacity)
+                        .any(|j| (*context_slot(self.table, j)).node == item.node);
+                match rename_slot_state(
+                    same_node,
+                    same_name,
+                    item.node == self.owner,
+                    found_elsewhere,
+                ) {
+                    RenameSlotState::Present => {}
+                    RenameSlotState::Detached => item.present = false,
+                    RenameSlotState::Conflict => {
+                        valid = false;
+                        break;
+                    }
                 }
             }
             if valid {
@@ -2657,8 +2853,10 @@ impl RenamePlan {
                         self.table,
                         ptr::addr_of!((*slot).name),
                         ptr::addr_of!(self.new_root),
-                    )) && !(0..self.len).any(|j| (*self.items.add(j)).index == i)
-                    {
+                    )) && !(0..self.len).any(|j| {
+                        let item = &*self.items.add(j);
+                        item.present && item.index == i && item.node == (*slot).node
+                    }) {
                         valid = false;
                         break;
                     }
@@ -2667,6 +2865,9 @@ impl RenamePlan {
             if valid {
                 for i in 0..self.len {
                     let item = &mut *self.items.add(i);
+                    if !item.present {
+                        continue;
+                    }
                     let slot = context_slot(self.table, item.index);
                     if item.source {
                         (*slot).name = ptr::read(ptr::addr_of!(item.new));
@@ -2695,7 +2896,7 @@ impl RenamePlan {
             }
             for i in 0..self.len {
                 let item = &mut *self.items.add(i);
-                if item.source {
+                if item.source && item.present {
                     let inline = item
                         .node
                         .cast::<crate::file::OwnedFileNode>()
@@ -2803,6 +3004,35 @@ pub unsafe fn snapshot_open_nodes(
 #[cfg(test)]
 mod notification_tests {
     use super::*;
+    #[test]
+    fn rename_snapshot_allows_only_detached_children() {
+        assert_eq!(
+            rename_slot_state(true, true, false, false),
+            RenameSlotState::Present
+        );
+        assert_eq!(
+            rename_slot_state(false, false, false, false),
+            RenameSlotState::Detached
+        );
+        assert_eq!(
+            rename_slot_state(false, false, true, false),
+            RenameSlotState::Conflict
+        );
+        assert_eq!(
+            rename_slot_state(false, false, false, true),
+            RenameSlotState::Conflict
+        );
+        assert_eq!(
+            rename_slot_state(true, false, false, false),
+            RenameSlotState::Conflict
+        );
+    }
+    #[test]
+    fn stream_fast_info_never_outlives_main_basic_metadata() {
+        assert_eq!(fast_snapshot_expiration(false, 123), 123);
+        assert_eq!(fast_snapshot_expiration(true, 123), 0);
+        assert_eq!(fast_snapshot_expiration(true, u64::MAX), 0);
+    }
     #[test]
     fn context_growth_keeps_initial_and_existing_slots_stable() {
         #[repr(C)]
