@@ -1,0 +1,165 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>ZstdDrive · Desktop and tray design sheet</title>
+<style>
+@font-face{font-family:Geist;src:url("fonts/Geist/Geist.ttf");font-weight:100 900}
+@font-face{font-family:JB;src:url("fonts/JetBrainsMono/JetBrainsMonoNerdFontMono-Regular.ttf")}
+*{box-sizing:border-box}
+body{margin:0;color:var(--foreground,#262527);font:14px/20px Geist,"Segoe UI",sans-serif}
+main{max-width:1000px;margin:auto}
+figure{margin:0}
+figcaption{font-size:13px;line-height:18px;padding:10px 0 14px;opacity:.85}
+svg{width:18px;height:18px;stroke:currentColor;stroke-width:1.75;stroke-linecap:round;stroke-linejoin:round;fill:none;flex:none}
+.defs{position:absolute;width:0;height:0}
+code,.num{font:13px/18px JB,Consolas,monospace;font-variant-ligatures:none}
+.sheet{--z:#fdf402;--fg:#f7f6f3;--sub:#c5c3bf;--line:#ffffff24;--ok:#86e1ba;--warn:#ffd18a;--err:#ff9b97}
+.scene{padding:28px 20px;background:linear-gradient(144deg,transparent 40%,#171617ab 40.1%,#39373280 61%,transparent 61.1%),linear-gradient(147deg,#353331 8%,#726b4b 38%,#d1bb65 48%,#494538 48.1%,#1c1c20 72%,#585556);border-radius:var(--radius,14px);color:var(--fg)}
+.glass{background:rgba(32,31,33,.78);backdrop-filter:blur(24px);box-shadow:inset 0 0 0 1px var(--line),0 12px 36px #00000047;border-radius:12px;overflow:hidden}
+.app{max-width:808px;margin:auto;display:grid;grid-template-columns:158px 1fr}
+.side{background:#171619ab;display:flex;flex-direction:column;gap:4px;padding:16px 12px 12px}
+.brand{background:#87847e;border-radius:8px;height:116px;display:grid;place-items:center;margin:0 0 18px}
+.brand img{width:116px;display:block;margin-top:0}
+.nav,.button,.row,.flex,.cap,.name,.badge,.info,.bar,.rail,.key{display:flex;align-items:center;gap:10px}
+.nav,.row,.button{font-weight:500;border-radius:6px}
+.nav{min-height:38px;padding:0 10px;color:#e2e0de}
+.active{background:#fdf4021c;color:var(--z);position:relative}
+.active:before,.hover:before{content:"";position:absolute;left:0;width:3px;height:16px;border-radius:3px;background:var(--z)}
+.push{margin-left:auto}
+.bottom{margin-top:auto}
+.content{min-width:0;padding:0 24px 22px}
+.cap{height:44px;justify-content:end;gap:28px;margin-right:-6px;color:#dfdedb}
+.cap svg{width:15px;height:15px}
+.name{justify-content:space-between;flex-wrap:wrap;gap:6px}
+h1,h2,p{margin:0}
+h1{font-weight:600;font-size:22px;line-height:28px}
+h2{font-weight:600;font-size:15px;line-height:20px}
+.badge{font-size:13px;gap:6px;color:var(--ok)}
+.dot{width:7px;height:7px;border-radius:50%;background:currentColor;display:inline-block}
+.sub{font-size:13px;line-height:18px;color:var(--sub)}
+.path{margin-top:4px;overflow-wrap:anywhere}
+.block{background:#19181acf;border:1px solid #ffffff18;border-radius:8px;margin:20px 0 16px;padding:16px}
+.meter{height:12px;background:linear-gradient(to right,var(--z) 60%,#555456 60%);mask:repeating-linear-gradient(90deg,black 0 calc(2.5% - 2px),transparent calc(2.5% - 2px) 2.5%);margin:12px 0;border-radius:2px}
+.val{color:var(--z);font:14px/20px JB,Consolas,monospace}
+.metrics{display:grid;grid-template-columns:repeat(2,1fr);gap:8px;margin-top:16px;border-top:1px solid var(--line);padding-top:14px}
+.metrics code{display:block;margin-top:3px;font-size:14px;color:var(--fg)}
+.metrics div+div{border-left:1px solid var(--line);padding-left:16px}
+.key{min-height:32px;flex-wrap:wrap;gap:4px}
+.key code{margin-left:auto;font-size:13px}
+.buttons{margin:18px 0 16px;flex-wrap:wrap}
+.button{min-height:34px;padding:0 12px;gap:8px;background:#ffffff0d;box-shadow:inset 0 0 0 1px #ffffff45}
+.primary{background:var(--z);color:#1b1a1c;box-shadow:none}
+.info{align-items:flex-start;gap:8px}
+.info svg{width:16px;height:16px;margin-top:1px}
+.split{display:grid;grid-template-columns:minmax(350px,1.08fr) 1fr;gap:16px}
+.tray{display:flex;flex-direction:column;align-items:flex-end;justify-content:end;padding:28px 16px 0;overflow:hidden;background:linear-gradient(148deg,transparent 22%,#47443a9c 22.2%,#201f23 65%),linear-gradient(153deg,#988c65,#f9d452 39%,#17161a 39.2%)}
+.popup{width:316px;max-width:100%;padding:8px;background:rgba(34,33,35,.9);margin-bottom:8px}
+.head{display:flex;gap:12px;align-items:center;padding:8px 8px 10px}
+.mark{width:44px;height:44px;background:#87847e;border-radius:8px;display:grid;place-items:center;flex:none}
+.mark img{width:38px}
+.head .flex{gap:7px;flex-wrap:wrap}
+.head .sub{margin-top:3px}
+.rule{height:1px;background:var(--line);margin:6px 8px}
+.row{min-height:34px;padding:4px 10px;position:relative}
+.row svg{color:var(--sub)}
+.hover{background:#ffffff17}
+.hover svg{color:var(--z)}
+.bar{align-self:stretch;justify-content:end;background:#222126e6;height:44px;margin:0 -16px;padding:0 18px;gap:12px;border-top:1px solid #ffffff20}
+.bar img{width:20px}
+.dock{background:#ffffff1c;padding:6px;border-radius:5px;display:flex}
+.plate{background:#201f21;color:var(--fg);border-radius:var(--radius,14px);padding:20px;min-height:100%;display:flex;flex-direction:column;gap:16px;justify-content:space-between}
+.swatches{display:grid;grid-template-columns:repeat(3,1fr);gap:8px;margin-top:10px}
+.swatches i{display:block;height:46px;border-radius:6px;box-shadow:inset 0 0 0 1px #ffffff24;margin-bottom:6px}
+.swatches code{font-size:12px}
+.plate h2{margin-bottom:6px}
+.sample{font:600 22px/28px Geist,sans-serif}
+.rail{gap:14px;flex-wrap:wrap}
+.ring{outline:2px solid var(--z);outline-offset:2px}
+.switch{border-radius:20px;background:var(--z);width:40px;height:22px;padding:3px}
+.switch:after{content:"";display:block;background:#1b1a1c;border-radius:50%;width:16px;height:16px;margin-left:auto}
+@media(max-width:690px){.split{grid-template-columns:1fr}.scene:not(.tray){padding:16px}.app{grid-template-columns:1fr}.side{flex-direction:row;align-items:center;padding:10px 14px}.brand{width:68px;height:56px;margin:0 auto 0 0}.brand img{width:62px;margin:0}.nav{font-size:0;gap:0;padding:0 9px}.bottom{margin-top:0}.cap{display:none}.content{padding:16px}.block{padding:12px;margin:16px 0}.plate{gap:20px}.tray{align-items:center}.buttons{gap:8px}.button{padding:0 10px}}
+@media(max-width:370px){.metrics{grid-template-columns:1fr}.metrics div+div{padding:0;border:0}.row{font-size:13px}.side{padding:8px}.head{gap:8px}.name{gap:8px}.plate{padding:16px}.mark{width:34px;height:34px}.mark img{width:30px}}
+</style>
+</head>
+<body>
+<svg xmlns="http://www.w3.org/2000/svg" class="defs" aria-hidden="true">
+<symbol id="drive" viewBox="0 0 24 24"><path d="m3 13 3-8h12l3 8"/><rect x="2" y="12" width="20" height="7" rx="2"/><path d="M15 15.5h.01m3 0h.01"/></symbol>
+<symbol id="plus" viewBox="0 0 24 24"><path d="M12 5v14M5 12h14"/></symbol>
+<symbol id="tools" viewBox="0 0 24 24"><path d="M4 6h6m4 0h6M4 12h10m4 0h2M4 18h2m4 0h10"/><circle cx="12" cy="6" r="2"/><circle cx="16" cy="12" r="2"/><circle cx="8" cy="18" r="2"/></symbol>
+<symbol id="folder" viewBox="0 0 24 24"><path d="M3 18V6a2 2 0 0 1 2-2h5l2 3h7a2 2 0 0 1 2 2v1M3 18l3-7h16l-3 8H3z"/></symbol>
+<symbol id="eject" viewBox="0 0 24 24"><path d="m4 14 8-10 8 10zM4 19h16"/></symbol>
+<symbol id="recover" viewBox="0 0 24 24"><path d="M3 5v6h6M3 11a9 9 0 1 1 2 7M12 8v5l3 2"/></symbol>
+<symbol id="app" viewBox="0 0 24 24"><rect x="3" y="4" width="18" height="16" rx="2"/><path d="M3 9h18m-12 0v11"/></symbol>
+<symbol id="exit" viewBox="0 0 24 24"><path d="M12 3v8m-6-5a9 9 0 1 0 12 0"/></symbol>
+<symbol id="info" viewBox="0 0 24 24"><circle cx="12" cy="12" r="9"/><path d="M12 11v5m0-9v.2"/></symbol>
+<symbol id="min" viewBox="0 0 24 24"><path d="M4 12h16"/></symbol>
+<symbol id="max" viewBox="0 0 24 24"><rect x="5" y="5" width="14" height="14"/></symbol>
+<symbol id="close" viewBox="0 0 24 24"><path d="m5 5 14 14M19 5 5 19"/></symbol>
+<symbol id="up" viewBox="0 0 24 24"><path d="m6 15 6-6 6 6"/></symbol>
+</svg>
+<main class="sheet">
+<figure>
+<div class="scene">
+<div class="app glass">
+<div class="side">
+<div class="brand"><img src="../assets/logo.png" alt="ZstdDrive"></div>
+<div class="nav active"><svg><use href="#drive"/></svg>Volumes</div>
+<div class="nav"><svg><use href="#plus"/></svg>New volume</div>
+<div class="nav"><svg><use href="#recover"/></svg>Recovery</div>
+<div class="nav bottom"><svg><use href="#tools"/></svg>Settings</div>
+</div>
+<div class="content">
+<div class="cap"><svg><use href="#min"/></svg><svg><use href="#max"/></svg><svg><use href="#close"/></svg></div>
+<div class="name"><h1>dev.zdrive</h1><div class="badge"><i class="dot"></i>Mounted on Z:</div></div>
+<p class="sub path"><code>D:\Volumes\dev.zdrive</code></p>
+<div class="block">
+<div class="name"><h2>Logical quota</h2><span class="val">60%</span></div>
+<div class="meter"></div>
+<div class="sub"><code style="color:var(--fg)">1.20 GiB</code> used of <code>2.00 GiB</code></div>
+<div class="metrics sub"><div>Available to write<code>819.2 MiB</code></div><div>Allocated on host<code>512.0 MiB</code></div></div>
+</div>
+<div class="key sub">Compression<code>Zstd · Level 3</code></div>
+<div class="key sub">Chunk size<code>64 KiB</code></div>
+<div class="key sub">Open handles<code>0</code></div>
+<div class="flex buttons"><div class="button primary"><svg><use href="#folder"/></svg>Open Z:</div><div class="button"><svg><use href="#eject"/></svg>Unmount…</div></div>
+<div class="info sub"><svg><use href="#info"/></svg>Experimental storage. Keep independent copies of your files.</div>
+</div>
+</div>
+</div>
+<figcaption>01 &nbsp; Mounted volume · Sample data · Acrylic over a simulated desktop</figcaption>
+</figure>
+<div class="split">
+<figure>
+<div class="scene tray">
+<div class="popup glass">
+<div class="head"><div class="mark"><img src="tray/ZstdDrive-tray.png" alt=""></div><div><div class="flex"><h2>dev.zdrive</h2><span class="badge"><i class="dot"></i>Mounted</span></div><div class="sub"><code>Z: · 819.2 MiB</code> available</div></div></div>
+<div class="rule"></div>
+<div class="row"><svg><use href="#app"/></svg>Show ZstdDrive</div>
+<div class="row hover"><svg><use href="#folder"/></svg>Open Z: in Explorer</div>
+<div class="row"><svg><use href="#eject"/></svg>Unmount Z:…</div>
+<div class="rule"></div>
+<div class="row"><svg><use href="#plus"/></svg>New volume…</div>
+<div class="row"><svg><use href="#tools"/></svg>Settings…</div>
+<div class="rule"></div>
+<div class="row"><svg><use href="#exit"/></svg>Exit ZstdDrive…</div>
+</div>
+<div class="bar"><svg><use href="#up"/></svg><div class="dock"><img src="tray/ZstdDrive-tray.png" alt="ZstdDrive tray icon"></div><code>10:42</code></div>
+</div>
+<figcaption>02 &nbsp; Tray context menu · Pointer over Open</figcaption>
+</figure>
+<figure>
+<div class="plate">
+<div><h2>Brand and surface</h2>
+<div class="swatches"><div><i style="background:#fdf402"></i><code>#FDF402</code></div><div><i style="background:#2f2e2f"></i><code>#2F2E2F</code></div><div><i style="background:#201f21"></i><code>#201F21</code></div></div></div>
+<div><div class="sample">Geist Semibold</div><p class="sub">Geist Regular for labels and help</p><code class="val">Z: &nbsp; 0123456789 &nbsp; 64 KiB</code></div>
+<div><h2>Keyboard focus and switch</h2><div class="rail" style="padding:6px 4px"><div class="button ring">Mount…</div><span class="switch"></span><span class="sub">Reduce motion</span></div></div>
+<div class="rail"><span class="badge"><i class="dot"></i>Mounted</span><span class="badge" style="color:var(--warn)">△ Low space</span><span class="badge" style="color:var(--err)">⊗ Error</span></div>
+</div>
+<figcaption>03 &nbsp; Type, color and control states</figcaption>
+</figure>
+</div>
+</main>
+</body>
+</html>

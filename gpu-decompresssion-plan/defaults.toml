@@ -1,0 +1,38 @@
+# Example only. Preserve existing volume geometry and user overrides.
+[compression]
+foreground = 1
+normal = 3
+extremely_frequent = -5
+temporary = -3
+cargo_intermediate = -1
+workers = 2
+hot_writes = 8
+hot_window_ms = 2000
+quiet_ms = 5000
+min_saved_bytes = 128
+min_saved_percent = 2
+external_dictionary = false
+
+[maintenance]
+enabled = false # enable +3 after race and recovery gates
+level = 3
+idle_seconds = 300
+deep_enabled = false
+deep_level = 5
+deep_idle_seconds = 1800
+min_extra_savings_percent = 10
+input_mib_per_second = 16
+workers = 1
+
+[read]
+cache_mib = 128
+inflight_mib = 64
+
+[gpu]
+mode = "off" # off, shadow, auto
+directstorage = false
+d3d12_compute = false
+min_frames = 16
+min_decoded_mib = 4
+max_batch_wait_us = 100
+max_inflight_batches = 2

@@ -1,0 +1,29 @@
+id,scenario,expected
+01,Legacy golden fixtures with CPU-only build,Same manifest and no volume rewrite
+02,Unknown encoding and corrupt lengths,Explicit bounded failure
+03,Zero overwrite of nonzero chunk,Hole and deferred safe reclamation
+04,Incompressible random payload,Raw selected and exact bytes
+05,All six levels and odd tails,Fresh CPU decode matches
+06,Overwrite across two chunks then shrink and grow,No stale tail bytes
+07,Hot threshold and quiet interval,Correct signed levels and no oscillation
+08,Temp and Cargo policy overlap,Deterministic precedence
+09,Background job races overwrite,Stale candidate discarded
+10,Delete during pinned read,No ID alias or early extent reuse
+11,Full allocator during replacement,Old mapping remains readable
+12,Child termination around commit,Recovery yields valid commit prefix
+13,Missing GPU DLL and absent device,CPU mount verify and export
+14,Valid CPU frame outside GPU profile,CPU fallback
+15,Malformed frame and trailing bytes,Rejected before GPU submission
+16,Runtime CPU fallback,No false GPU attribution
+17,DirectStorage memory and file parity,Verified bytes equal CPU oracle
+18,D3D12 batch partial tail,Byte equality including last range
+19,Simulated timeout and late completion,Exactly one delivery and safe cleanup
+20,Injected GPU mismatch,Backend disabled and verified CPU retry
+21,Simulated device removal,No lost writes and CPU progress
+22,Cache eviction under concurrent read,No stale completion or leak
+23,Cancel request during GPU transfer,Resources retained through safe completion
+24,Deep pass without physical gain,Skip rewrite
+25,Mapped writes plus FlushFileBuffers,Correct persisted data
+26,Offline Cargo and concurrent extraction,Correct results and measured latency
+27,CPU rollback after GPU use,No conversion or data difference
+28,Adjacent live and reclaimed sparse extents,Live neighbor survives remount

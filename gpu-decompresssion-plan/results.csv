@@ -1,0 +1,1 @@
+commit,run_id,seed,host,driver,runtime,workload,level,backend_requested,backend_observed,chunk_bytes,batch_frames,cache_state,repeat,elapsed_ms,useful_bytes,cpu_ms,p50_us,p95_us,p99_us,queue_us,upload_us,decode_us,readback_us,verify_us,copy_us,allocated_bytes,host_write_bytes,fallback_count,verified

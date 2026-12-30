@@ -1,0 +1,30 @@
+PRAGMA foreign_keys=ON;
+BEGIN;
+PRAGMA user_version=1;
+CREATE TABLE volume(
+ id INTEGER PRIMARY KEY CHECK(id=1), uuid BLOB NOT NULL CHECK(length(uuid)=16),
+ chunk_bytes INTEGER NOT NULL CHECK(chunk_bytes IN(16384,65536,131072,262144)),
+ quota INTEGER NOT NULL CHECK(quota>0), level INTEGER NOT NULL CHECK(level BETWEEN 1 AND 9),
+ owner_sid BLOB NOT NULL, name_rule TEXT NOT NULL, clean INTEGER NOT NULL CHECK(clean IN(0,1))
+) STRICT;
+CREATE TABLE node(
+ id INTEGER PRIMARY KEY AUTOINCREMENT, kind TEXT NOT NULL CHECK(kind IN('file','dir')),
+ eof INTEGER NOT NULL CHECK(eof>=0), attrs INTEGER NOT NULL, generation INTEGER NOT NULL,
+ created INTEGER NOT NULL, accessed INTEGER NOT NULL, written INTEGER NOT NULL, changed INTEGER NOT NULL,
+ orphan INTEGER NOT NULL DEFAULT 0 CHECK(orphan IN(0,1)),
+ CHECK(kind='file' OR eof=0)
+) STRICT;
+CREATE TABLE entry(
+ parent INTEGER NOT NULL REFERENCES node(id), name_key BLOB NOT NULL,
+ display_utf16 BLOB NOT NULL, child INTEGER NOT NULL UNIQUE REFERENCES node(id),
+ PRIMARY KEY(parent,name_key)
+) STRICT, WITHOUT ROWID;
+CREATE TABLE chunk(
+ file INTEGER NOT NULL REFERENCES node(id) ON DELETE CASCADE,
+ idx INTEGER NOT NULL CHECK(idx>=0), codec INTEGER NOT NULL CHECK(codec IN(0,1)),
+ plain_len INTEGER NOT NULL CHECK(plain_len BETWEEN 1 AND 262144),
+ digest BLOB NOT NULL CHECK(length(digest)=32), payload BLOB NOT NULL,
+ CHECK(length(payload) BETWEEN 1 AND plain_len),
+ CHECK(codec<>0 OR length(payload)=plain_len), PRIMARY KEY(file,idx)
+) STRICT, WITHOUT ROWID;
+COMMIT;
