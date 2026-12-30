@@ -16,7 +16,8 @@ try {
         'target/run.txt','desktop/target/output','artifacts/kit','installer/dist/setup',
         'build/worker','bin/tool.exe','worker.dll','test.pdb','setup.msi','file.zip',
         'debug.log','scratch.tmp','cache/index','temp/data','.cache/abc','tmp/example',
-        'foo.zdrive','fixtures/example.zdrive','foo.zdrive-wal','data.bin','.env','cert.pfx'
+        'foo.zdrive','fixtures/example.zdrive','foo.zdrive-wal','data.bin','.env','cert.pfx',
+        'winfsp-x64.sys','winfsp.cat','test.cer'
     )
     $hits=git check-ignore --no-index -- @samples
     if($LASTEXITCODE -or (Compare-Object $hits $samples)){throw 'Check .gitignore against release exclusions'}

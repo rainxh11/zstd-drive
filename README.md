@@ -104,7 +104,7 @@ From another elevated terminal, check `.\zdrive.exe stats X: --json` and use `.\
 
 Keep the live Docker disk image on a fixed NTFS drive, outside your mounted ZstdDrive. Choose the location under **Docker Desktop → Settings → Resources → Advanced**. You can keep offline copies on ZstdDrive. A successful file copy alone does not verify that WSL can attach the disk.
 
-I verified Windows path resolution and the Windows VM access grant and revoke operations on a disposable drive with both compatibility options enabled. Live Docker and WSL disk attachment still need end-to-end testing.
+**A live Docker VHDX on a ZstdDrive mount caused a Windows blue screen with WinFsp 2026.** The crash occurred during virtual disk expansion after Docker had started successfully. Keep live VHDX files off these mounts. The [experimental WinFsp driver patch](winfsp/README.md) is for isolated VM testing only and is excluded from the desktop and CLI packages.
 
 If a move to ZstdDrive left Docker Desktop stopped with `Wsl/0x800703ed` during `--import-in-place`, keep the source mounted. For the two-disk layout with `main\ext4.vhdx` and `disk\docker_data.vhdx`, use PowerShell 7.2 or later from the installation folder. Choose a new top-level directory on NTFS.
 

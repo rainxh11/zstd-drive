@@ -1,0 +1,31 @@
+diff --git a/src/sys/driver.h b/src/sys/driver.h
+index cbec7272..548e10ad 100644
+--- a/src/sys/driver.h
++++ b/src/sys/driver.h
+@@ -238,6 +238,9 @@ VOID FspTraceNtStatus(const char *file, int line, const char *func, NTSTATUS Sta
+     FSP_ENTER_(ioentr, __VA_ARGS__);    \
+     do                                  \
+     {                                   \
++        /* An arriving read/write IRP may have been reused by the caller. */\
++        if (IRP_MJ_READ == IrpSp->MajorFunction || IRP_MJ_WRITE == IrpSp->MajorFunction)\
++            FspIrpInitializeTransfer(Irp);\
+         if (0 != fsp_top_level_irp)     \
+             FspPropagateTopFlags(Irp, fsp_top_level_irp);\
+         IoSetTopLevelIrp(Irp);          \
+@@ -791,6 +794,16 @@ VOID FspProcessBufferRelease(PVOID BufferCookie, PVOID Buffer);
+ #define FspIrpDictNext(Irp)             \
+     (*(PIRP *)&(Irp)->Tail.Overlay.DriverContext[1])
+ static inline
++VOID FspIrpInitializeTransfer(PIRP Irp)
++{
++    /*
++     * The request and both sets of lock flags share this slot. Initialize
++     * them together before propagating top-level flags. Work queue retries
++     * call the transfer routine directly and retain the existing request.
++     */
++    Irp->Tail.Overlay.DriverContext[2] = 0;
++}
++static inline
+ FSP_FSCTL_TRANSACT_REQ *FspIrpRequest(PIRP Irp)
+ {
+     return (PVOID)((UINT_PTR)Irp->Tail.Overlay.DriverContext[2] & ~0xf);

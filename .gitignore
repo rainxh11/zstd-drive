@@ -6,6 +6,9 @@ build/
 out/
 *.exe
 *.dll
+*.sys
+*.cat
+*.cer
 *.pdb
 *.obj
 *.lib
