@@ -4,6 +4,8 @@ Keep live Docker and WSL disks on native NTFS. This folder contains a C patch fo
 
 ## Scope
 
+The [all-Rust port](rust/README.md) is in progress. It builds as an offline library. The build and guest results below apply only to the patched C baseline.
+
 The Windows crash dump showed a bugcheck 0x1E while the virtual disk driver was expanding valid data length. The call passed through Filter Manager into WinFsp. The [maintainer's stack in WinFsp issue 651](https://github.com/winfsp/winfsp/issues/651#issuecomment-3848106659) shows a similar operation. The available symbols do not establish the exact faulting WinFsp source line in our dump.
 
 The change addresses one concrete lifecycle error. On arrival, a read or write can carry driver context from a previous use of the I/O request packet (IRP). WinFsp uses one slot for both a request pointer and lock flags. The patch initializes that slot before propagating the current top-level flags. An internal retry enters the transfer routine directly and keeps its request. Other dispatch types and the other context slots are unchanged.
@@ -47,6 +49,8 @@ Set-Location C:\ZDriveLab
 ~~~
 
 Each run creates a private 20 GiB sparse container, mounts it with Windows metadata and Mount Manager, and copies a new expandable 12 GiB VHDX onto it. Only the new, identity-checked, blank virtual disk is partitioned and formatted. The test writes NTFS files, flushes, verifies SHA-256 digests computed from input data, detaches the disk, unmounts the outer volume and runs a full offline check. Each subsequent pass reattaches both layers and rechecks all files. A final pass runs without new writes. The parallel test mixes buffered and write-through streams.
+
+The optional `-ExerciseUpdates` workload requires `-ExpectedDriverHash` with the recorded SHA-256 of the signed guest image. It adds truncation and regrowth, a zero-gap read from another handle, randomly positioned overwrites around sector and page boundaries, mapped writes, flushes, rename and digest checks on reattachment. Its file generator passed a plain-file check. No guest result includes this option yet.
 
 Evidence and disposable volumes remain in `C:\ZDriveLab\runs`. Save results outside the guest before reverting a checkpoint. After the run, restore the original driver path and boot settings, remove temporary test certificates and their private key, and verify the stock driver after reboot. The test never starts Docker or changes its disk location.
 

@@ -1,7 +1,8 @@
 # Windows PowerShell 5.1 in the disposable guest. Never run a candidate driver on the host.
 [CmdletBinding()]
 param([ValidateRange(1,8)][int]$Rounds=3, [ValidateRange(32,1024)][int]$MiB=256,
-      [ValidateRange(1,8)][int]$Writers=1)
+      [ValidateRange(1,8)][int]$Writers=1, [switch]$ExerciseUpdates,
+      [ValidatePattern('^[0-9A-Fa-f]{64}$')][string]$ExpectedDriverHash)
 $ErrorActionPreference='Stop'
 $ProgressPreference='SilentlyContinue'
 if($env:COMPUTERNAME -ne 'ZDRIVE-LAB' -or
@@ -9,12 +10,15 @@ if($env:COMPUTERNAME -ne 'ZDRIVE-LAB' -or
     throw 'This test is restricted to the ZDRIVE-LAB Hyper-V guest.'
 }
 if($Rounds*$MiB*$Writers -gt 8192){throw 'Limit test data to 8 GiB'}
+if($ExerciseUpdates -and !$ExpectedDriverHash){throw 'Pin the signed test image for the extended workload'}
 if(!('ZDriveVhdWriters' -as [type])){Add-Type -Path "$PSScriptRoot\VhdWriters.cs"}
 $base='C:\ZDriveLab'
 $sys="$base\winfsp-x64.sys"
 $driver=@(Get-CimInstance Win32_SystemDriver -Filter "Name like 'WinFsp+%' AND State='Running'")
 if($driver.Count -ne 1 -or $driver[0].PathName -ne "\??\$sys" -or
    (Get-AuthenticodeSignature $sys).Status -ne 'Valid'){throw 'Expected the running test-signed guest driver'}
+$driverHash=(Get-FileHash -LiteralPath $sys).Hash
+if($ExpectedDriverHash -and $driverHash -ne $ExpectedDriverHash){throw 'Unexpected test image hash'}
 $cli="$base\zdrive.exe"
 $exe="$base\zd-windows.exe"
 $run=[guid]::NewGuid().ToString()
@@ -86,7 +90,7 @@ $hashes=@{}
 $attached=$false
 $child=$null
 try {
-    Write-Step "Run $run $(Get-FileHash $sys|Select-Object -ExpandProperty Hash)"
+    Write-Step "Run $run $driverHash updates=$ExerciseUpdates"
     $volume=Invoke-Cli create $path --quota 20GiB --level 1 --chunk 64KiB --windows-metadata|ConvertFrom-Json
     if(!$volume.uuid){throw 'Missing container ID'}
     $seed="$dir\blank.vhdx"
@@ -120,6 +124,16 @@ try {
             for($i=0;$i -lt $files.Length;$i++){
                 $hashes[[IO.Path]::GetFileName($files[$i])]=$expected[$i]
             }
+            if($ExerciseUpdates){
+                Assert-Owner
+                Assert-Inner
+                Write-Step 'Truncate, extend, read, overwrite, map, flush and rename'
+                $updates=[string[]]@(for($i=0;$i -lt $Writers;$i++){"R:\updates-$pass-$i.bin"})
+                $digests=[ZDriveVhdWriters]::Update($updates,$pass)
+                for($i=0;$i -lt $updates.Length;$i++){
+                    $hashes[[IO.Path]::GetFileName($updates[$i])]=$digests[$i]
+                }
+            }
             Test-Data
         }
         Assert-Inner
@@ -130,6 +144,7 @@ try {
         if($pass -lt $Rounds -and $after -le $before){throw 'No VHDX expansion observed'}
         Stop-Outer
     }
+    if((Get-FileHash -LiteralPath $sys).Hash -ne $driverHash){throw 'Driver image changed during test'}
     Write-Step 'PASS'
 } catch {
     Write-Step "Failed at $($_.InvocationInfo.ScriptLineNumber): $($_.Exception.Message)"
