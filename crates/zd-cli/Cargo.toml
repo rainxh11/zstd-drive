@@ -1,0 +1,21 @@
+[package]
+name = "zd-cli"
+edition.workspace = true
+version.workspace = true
+publish.workspace = true
+
+[dependencies]
+zstd="0.13"
+uuid={version="1",features=["v4"]}
+zd-core={path="../zd-core"}
+zd-platform={path="../zd-platform"}
+clap.workspace=true
+anyhow.workspace=true
+serde_json.workspace=true
+blake3="1"
+[[bin]]
+name="zdrive"
+path="src/main.rs"
+[features]
+directstorage=["zd-core/directstorage"]
+compute=["zd-core/compute"]

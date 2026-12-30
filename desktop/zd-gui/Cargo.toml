@@ -1,0 +1,38 @@
+[package]
+name = "zd-gui"
+version = "0.1.0"
+edition = "2024"
+publish = false
+
+[[bin]]
+name = "ZstdDrive"
+path = "src/main.rs"
+
+[[bin]]
+name = "ZstdDriveSetup"
+path = "../../installer/src/main.rs"
+required-features = ["setup"]
+
+[features]
+setup = ["dep:sha2", "dep:tempfile", "dep:zip", "dep:windows"]
+
+[target.'cfg(windows)'.dependencies]
+zd-control = {path = "../zd-control"}
+zd-platform.workspace = true
+serde_json.workspace = true
+anyhow.workspace = true
+uuid.workspace = true
+gpui = { version = "=0.3.0", default-features = false, features = ["windows-manifest"] }
+gpui_platform = { version = "=0.3.0", default-features = false }
+raw-window-handle = "0.6"
+windows-registry = "0.6"
+windows-sys = { version = "0.61", features = ["Win32_UI_WindowsAndMessaging","Win32_UI_Shell","Win32_System_LibraryLoader","Win32_UI_Controls_Dialogs","Win32_UI_HiDpi","Win32_UI_Accessibility","Win32_Graphics_Gdi","Win32_Graphics_Dwm","Win32_System_Threading","Win32_Security"] }
+unicode-segmentation = "1"
+sha2 = { version = "0.11", optional = true }
+tempfile = { version = "3", optional = true }
+zip = { version = "4", default-features = false, features = ["deflate"], optional = true }
+windows = { version = "0.62.2", features = ["Win32_Foundation","Win32_System_Com","Win32_UI_Shell"], optional = true }
+
+[build-dependencies]
+serde_json.workspace = true
+embed-resource = "3"

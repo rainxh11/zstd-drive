@@ -1,0 +1,162 @@
+create_test............................ OK 0.17s
+--- COMPLETE ---
+
+create_fileattr_test................... OK 0.20s
+--- COMPLETE ---
+
+create_readonlydir_test................ OK 0.06s
+--- COMPLETE ---
+
+create_related_test.................... OK 0.05s
+--- COMPLETE ---
+
+create_allocation_test................. OK 0.04s
+--- COMPLETE ---
+
+create_sd_test SKIP unsupported or privileged
+create_notraverse_test SKIP unsupported or privileged
+create_backup_test SKIP unsupported or privileged
+create_restore_test SKIP unsupported or privileged
+create_share_test...................... OK 0.03s
+--- COMPLETE ---
+
+create_curdir_test..................... OK 0.00s
+--- COMPLETE ---
+
+create_namelen_test.................... OK 0.08s
+--- COMPLETE ---
+
+getfileattr_test SKIP unsupported or privileged
+getfileinfo_test....................... OK 0.02s
+--- COMPLETE ---
+
+getfileinfo_name_test.................. OK 0.02s
+--- COMPLETE ---
+
+setfileinfo_test....................... OK 0.07s
+--- COMPLETE ---
+
+delete_test............................ OK 0.05s
+--- COMPLETE ---
+
+delete_access_test SKIP unsupported or privileged
+delete_pending_test.................... OK 0.02s
+--- COMPLETE ---
+
+delete_mmap_test....................... OK 0.03s
+--- COMPLETE ---
+
+delete_standby_test.................... OK 0.26s
+--- COMPLETE ---
+
+delete_ex_test SKIP POSIX unlink and rename disabled
+rename_test............................ OK 0.14s
+--- COMPLETE ---
+
+rename_backslash_test.................. OK 0.06s
+--- COMPLETE ---
+
+rename_open_test....................... OK 0.03s
+--- COMPLETE ---
+
+rename_caseins_test.................... OK 0.06s
+--- COMPLETE ---
+
+rename_flipflop_test................... OK 0.49s
+--- COMPLETE ---
+
+rename_mmap_test....................... OK 0.06s
+--- COMPLETE ---
+
+rename_standby_test.................... OK 0.35s
+--- COMPLETE ---
+
+rename_ex_test SKIP POSIX unlink and rename disabled
+getvolinfo_test........................ OK 0.01s
+--- COMPLETE ---
+
+setvolinfo_test SKIP unsupported or privileged
+getsecurity_test SKIP unsupported or privileged
+setsecurity_test SKIP unsupported or privileged
+rdwr_noncached_test.................... OK 0.06s
+--- COMPLETE ---
+
+rdwr_noncached_overlapped_test......... OK 0.06s
+--- COMPLETE ---
+
+rdwr_cached_test....................... OK 0.06s
+--- COMPLETE ---
+
+rdwr_cached_append_test................ OK 0.03s
+--- COMPLETE ---
+
+rdwr_cached_overlapped_test............ OK 0.05s
+--- COMPLETE ---
+
+rdwr_writethru_test.................... OK 0.05s
+--- COMPLETE ---
+
+rdwr_writethru_append_test............. OK 0.03s
+--- COMPLETE ---
+
+rdwr_writethru_overlapped_test......... OK 0.05s
+--- COMPLETE ---
+
+rdwr_mmap_test......................... OK 0.30s
+--- COMPLETE ---
+
+rdwr_mixed_test........................ OK 0.06s
+--- COMPLETE ---
+
+flush_test............................. OK 0.14s
+--- COMPLETE ---
+
+flush_volume_test SKIP not exercised in external mode
+lock_noncached_test.................... OK 0.04s
+--- COMPLETE ---
+
+lock_noncached_overlapped_test......... OK 0.04s
+--- COMPLETE ---
+
+lock_cached_test....................... OK 0.04s
+--- COMPLETE ---
+
+lock_cached_overlapped_test............ OK 0.04s
+--- COMPLETE ---
+
+querydir_test.......................... OK 8.35s
+--- COMPLETE ---
+
+querydir_expire_cache_test SKIP not exercised in external mode
+querydir_buffer_overflow_test.......... OK 0.02s
+--- COMPLETE ---
+
+querydir_namelen_test.................. OK 0.09s
+--- COMPLETE ---
+
+dirnotify_test......................... OK 1.06s
+--- COMPLETE ---
+
+exec_test SKIP direct execution failed with error 1005
+exec_delete_test SKIP direct execution failed with error 1005
+exec_rename_test SKIP direct execution failed with error 1005
+exec_rename_dir_test SKIP direct execution failed with error 1005
+reparse_guid_test SKIP unsupported or privileged
+reparse_nfs_test SKIP unsupported or privileged
+reparse_symlink_test SKIP unsupported or privileged
+reparse_symlink_relative_test SKIP unsupported or privileged
+stream_create_test SKIP unsupported or privileged
+stream_create_overwrite_test SKIP unsupported or privileged
+stream_create_related_test SKIP unsupported or privileged
+stream_create_sd_test SKIP unsupported or privileged
+stream_create_share_test SKIP unsupported or privileged
+stream_getfileinfo_test SKIP unsupported or privileged
+stream_setfileinfo_test SKIP unsupported or privileged
+stream_delete_test SKIP unsupported or privileged
+stream_delete_pending_test SKIP unsupported or privileged
+stream_rename_flipflop_test SKIP unsupported or privileged
+stream_getsecurity_test SKIP unsupported or privileged
+stream_setsecurity_test SKIP unsupported or privileged
+stream_getstreaminfo_test SKIP unsupported or privileged
+stream_getstreaminfo_expire_cache_test SKIP unsupported or privileged
+stream_dirnotify_test SKIP unsupported or privileged

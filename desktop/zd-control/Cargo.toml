@@ -1,0 +1,19 @@
+[package]
+name = "zd-control"
+version = "0.1.0"
+edition = "2024"
+publish = false
+
+[dependencies]
+anyhow.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+uuid.workspace = true
+
+[target.'cfg(windows)'.dependencies]
+zd-platform.workspace = true
+windows-registry = "0.6"
+toml = "1.2"
+
+[dev-dependencies]
+tempfile = "3"

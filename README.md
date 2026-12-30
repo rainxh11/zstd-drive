@@ -1,0 +1,147 @@
+<p align="center">
+  <img src="assets/logo.png" alt="ZstdDrive" width="168">
+</p>
+
+<h1 align="center">ZstdDrive</h1>
+
+<p align="center">
+  Mount a compressed drive on Windows and keep its contents in one sparse <code>.zdrive</code> file.
+</p>
+
+<p align="center">
+  <a href="https://github.com/rainxh11/zstd-drive/releases/latest"><strong>Download for Windows x64</strong></a> ·
+  <a href="#install-with-scoop">Scoop</a> ·
+  <a href="#command-line">CLI</a> ·
+  <a href="#benchmarks">Benchmarks</a>
+</p>
+
+Choose a capacity, assign a drive letter and copy files in Explorer. You can give a volume 100 GiB of logical space without reserving 100 GiB on your SSD. Write data and the backing file grows. Delete files, close the last open handle and whole unused ranges return to NTFS. Your drive letter keeps the same capacity.
+
+![A mounted 100 GiB volume showing logical usage and host allocation](assets/screenshots/mounted.png)
+
+> [!WARNING]
+> **Experimental scratch storage.** Keep independent copies of important data. Run programs, toolchains and build scripts from NTFS. Direct execution from a mounted volume failed with Windows error 1005 in my tests. Read the [compatibility notes](RELEASE.md) before choosing a workload.
+
+## Install
+
+Use **Windows 11 x64** and a fixed local **NTFS** drive. Install [WinFsp](https://winfsp.dev/rel/) separately for mounting. I tested with WinFsp 2026. You can inspect, check and export a closed volume without WinFsp.
+
+### Windows setup
+
+1. Open the [latest release](https://github.com/rainxh11/zstd-drive/releases/latest) and download the `-setup.exe` asset. Compare `Get-FileHash .\ZstdDrive-0.1.0-setup.exe` with `SHA256SUMS.txt`.
+2. Choose a new or empty folder. By default, use `%LOCALAPPDATA%\Programs\ZstdDrive`. Choose whether to create a desktop shortcut and launch immediately.
+3. Click **Install**. Setup checks the embedded ZIP and each file before moving the complete package into place.
+
+<details>
+<summary>See Windows setup</summary>
+
+![Setup folder, launch and shortcut options](assets/screenshots/setup.png)
+
+</details>
+
+Prefer a portable copy? Extract the complete `-portable.zip` to a stable NTFS folder and open `ZstdDrive.exe`. Keep the executables, `gpu`, `recovery` and notices together. Neither method adds a command to PATH.
+
+### Install with Scoop
+
+With [Scoop](https://scoop.sh/) installed, add this repository as a bucket and install the portable build.
+
+~~~powershell
+scoop bucket add zstd-drive https://github.com/rainxh11/zstd-drive
+scoop install zstd-drive/zstd-drive
+zdrive --version
+~~~
+
+Open **ZstdDrive** from Start or run `ZstdDrive.exe`. Before updating, disable **Start ZstdDrive with Windows**, unmount every drive and exit from the tray. Refresh the bucket and update the package.
+
+~~~powershell
+scoop update
+scoop update zstd-drive
+~~~
+
+For a manual update, install to a fresh folder and reopen your existing containers. Re-enable startup from the new copy if desired. To remove the app, disable startup, unmount, exit and run `scoop uninstall zstd-drive` or remove the manual installation folder and shortcut. Keep your containers outside that folder.
+
+## Your first drive
+
+1. Open **New volume** and choose **Browse**. Pick a local NTFS location outside sync folders. Use a new subfolder so you get a private directory for your account.
+2. Enter a quota such as `100GiB`. Start with **64 KiB** chunks and **Zstd level 3**. Choose **Create volume**.
+3. Select a free drive letter, choose **Mount**, then open the drive in Explorer. Only files you put on the new drive participate in compression.
+4. Open **Volumes** to compare logical usage with **Allocated on host** and see the last hour of reads and writes. Right-click the tray icon for current speeds.
+5. Close files and choose **Unmount** when finished. Closing the window with a drive mounted hides it to the tray. Use **Open container** to mount the same file later.
+
+| Create a volume | Manage startup and GPU settings |
+| --- | --- |
+| ![New volume form](assets/screenshots/create.png) | ![Settings and automatic mounts](assets/screenshots/settings.png) |
+
+**Startup.** On first launch the desktop app enables startup for your account by default. Change this in **Settings**. Enable **Auto-mount** on individual volumes to restore them at launch. Preferences live in `%USERPROFILE%\.zdrive\config.toml`. Use the same Windows account to mount them again.
+
+**Space.** Watch free space on the backing disk. Leave at least 10 GiB or 5% of its capacity, whichever is greater, plus room for pending writes. You can run out of writable space before reaching the quota. See [storage layout and reclamation](STORAGE.md).
+
+## Benchmarks
+
+I measured a **Samsung 990 PRO NVMe SSD** with an **AMD Ryzen 5 5600G** and **AMD Radeon RX 7900 series** graphics on Windows 11 x64. I report the GPU at family level. For each decoder I used a temporary 16 MiB volume with 256 chunks, warmed it once and took the median of five verified runs.
+
+| Decoder | Throughput (MiB/s) | Median time (ms) |
+| --- | ---: | ---: |
+| **CPU, two workers** | **2,351.56** | **6.80** |
+| CPU, one worker | 1,705.21 | 9.38 |
+| DirectStorage GPU, file input | 1,252.54 | 12.77 |
+| DirectStorage CPU control | 988.57 | 16.19 |
+| DirectStorage GPU, memory input | 850.57 | 18.81 |
+| D3D12 compute | 740.64 | 21.60 |
+
+Two CPU workers finished about **1.88×** as much data per second as the fastest GPU path. These numbers include warm Windows cache reads, transfers and output verification. Use them to compare decoder paths. Sustained SSD speed and file copies through WinFsp can differ substantially.
+
+Choose **Benchmark**, select the host drive where you plan to store your container and run the comparison. Each test uses its own temporary `.zdrive`. Check the physical disk number because two drive letters can share one SSD.
+
+**GPU decompression** is off by default. Set it globally in **Settings**, then inherit or override it on each volume. In this release you can compare GPU results against CPU output on eligible reads. The CPU still supplies all mounted reads. No GPU path met both speed and latency requirements in my tests.
+
+[Per-drive measurements](results/gpu-drives.csv) · [GPU methodology](GPU.md) · [Filesystem tests](RESULTS.md)
+
+## Command line
+
+Open PowerShell in the installation folder. With Scoop you can use `zdrive` anywhere in place of `.\zdrive.exe`. Pick an unused letter and keep the printed file path and UUID.
+
+~~~powershell
+$dir = Join-Path $env:LOCALAPPDATA ("ZDrive-" + [guid]::NewGuid())
+$volume = Join-Path $dir "projects.zdrive"
+$volume
+.\zdrive.exe create $volume --quota 100GiB --chunk 64KiB --level 3
+if ($LASTEXITCODE) { throw 'Creation failed' }
+.\zdrive.exe mount $volume --drive Z:
+~~~
+
+Leave the mount running in the foreground. In a second PowerShell window, check the mapping and compare the UUID with the one from creation before writing to the drive. Close open files before unmounting.
+
+~~~powershell
+$info = .\zdrive.exe stats Z: --json | ConvertFrom-Json
+$info
+# After confirming the volume and closing your files
+.\zdrive.exe unmount Z: --uuid $info.uuid
+~~~
+
+List available drives and compare decoders on the host disk.
+
+~~~powershell
+.\zdrive.exe drives
+.\zdrive.exe benchmark --drive C:
+.\zdrive.exe mount --help
+.\zdrive.exe features
+~~~
+
+## Check and recover files
+
+After an unexpected stop, preserve the original container and work on a copy. In **Recovery**, inspect a closed volume, run a full check and export to a fresh directory. From the first terminal you can use the standalone recovery tool after the mount exits.
+
+~~~powershell
+.\recovery\zdrive.exe inspect $volume
+.\recovery\zdrive.exe check $volume --full
+if ($LASTEXITCODE) { throw 'Check failed. Keep the original container.' }
+.\recovery\zdrive.exe export $volume "$dir-recovered" > "$dir-manifest.jsonl"
+if ($LASTEXITCODE) { throw 'Keep the source, partial export and manifest.' }
+~~~
+
+Allow space for the full logical size of sparse files. Export recovers names and data, with hashes and metadata in the JSON Lines manifest. Keep that manifest private. For legacy v1 volumes, use the matching original recovery tool and copy verified exports into a fresh v2 volume.
+
+## Build and test
+
+Follow the [Windows build guide](BUILD.md) for toolchains, packaging and tests. See [WinFsp](https://github.com/winfsp/winfsp) for the filesystem runtime and license. Find bundled dependency notices in `desktop-notices` and `gpu`.

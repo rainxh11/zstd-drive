@@ -1,0 +1,925 @@
+#![windows_subsystem = "windows"]
+#[cfg(windows)]
+mod input;
+#[cfg(windows)]
+mod native;
+#[cfg(windows)]
+mod performance;
+#[cfg(windows)]
+mod popup;
+#[cfg(windows)]
+mod theme;
+#[cfg(windows)]
+mod views;
+#[cfg(windows)]
+use desktop::*;
+#[cfg(not(windows))]
+fn main() {
+    eprintln!("ZstdDrive requires Windows 11.");
+}
+#[cfg(windows)]
+fn main() {
+    if let Err(e) = run() {
+        native::alert(&format!("ZstdDrive could not start. {e:#}"))
+    }
+}
+
+#[cfg(windows)]
+mod desktop {
+    use super::{
+        input::{self, TextInput},
+        native, popup,
+        theme::*,
+    };
+    use gpui::{prelude::*, *};
+    use std::{
+        path::{Path, PathBuf},
+        sync::mpsc,
+        time::{Duration, Instant},
+    };
+    use zd_control::{
+        Action, AutoMount, Configuration, Controller, Preferences, Request, Settings, Slot,
+        Snapshot, offline,
+    };
+
+    pub fn filename(p: &Path) -> String {
+        p.file_name()
+            .unwrap_or_default()
+            .to_string_lossy()
+            .into_owned()
+    }
+    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+    pub enum Page {
+        Volumes,
+        Benchmark,
+        Active,
+        New,
+        Recovery,
+        Settings,
+        About,
+        Details,
+    }
+    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+    pub enum Select {
+        Letter,
+        Level,
+        Chunk,
+    }
+    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+    pub enum Decision {
+        Stop,
+        Exit,
+        Forget,
+    }
+    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+    pub enum Do {
+        Run(Action),
+        Nav(Page),
+        Confirm,
+        Cancel,
+        Create,
+        Browse,
+        Manifest,
+        Copy,
+        Reset,
+        Motion,
+        Transparency,
+        Opacity(i16),
+        Pick(Select),
+        Accept(usize),
+        Min,
+        Max,
+        Close,
+        Startup,
+        GlobalGpu,
+        VolumeGpu(uuid::Uuid, Option<bool>),
+        Disk(char),
+        RunBench,
+        Rescan,
+        TestDisk(char),
+        Auto(bool),
+        RemoveAuto(usize),
+        Switch(usize),
+    }
+    impl From<Action> for Do {
+        fn from(a: Action) -> Self {
+            Self::Run(a)
+        }
+    }
+    pub struct Desktop {
+        pub settings: Settings,
+        pub bench: offline::Bench,
+        pub others: Vec<Slot>,
+        pub slot_epoch: u64,
+        pub anchors: [ScrollHandle; 3],
+        pub path_width: usize,
+        exit_after_save: bool,
+        pub state: Snapshot,
+        pub t: Theme,
+        pub page: Page,
+        pub modal: Option<Decision>,
+        pub selector: Option<(Select, usize)>,
+        pub path: Entity<TextInput>,
+        pub quota: Entity<TextInput>,
+        pub level: u8,
+        pub chunk: u16,
+        pub letter: String,
+        pub focus: FocusHandle,
+        pub cancel_focus: FocusHandle,
+        pub scroll: ScrollHandle,
+        pub select_scroll: ScrollHandle,
+        pub validation: Option<String>,
+        pub narrow: bool,
+        pub stacked: bool,
+        pub changed: Instant,
+        controller: Controller,
+        instance: native::Instance,
+        tray: native::Tray,
+        popup: Option<WindowHandle<popup::Popup>>,
+        opening: bool,
+        send: mpsc::Sender<popup::Choice>,
+        choices: mpsc::Receiver<popup::Choice>,
+        explained: bool,
+        hidden: bool,
+        waiting: bool,
+        picking: bool,
+        pub slider: ScrollHandle,
+        pub dragging: bool,
+    }
+    pub fn run() -> anyhow::Result<()> {
+        let Some(instance) = native::Instance::acquire()? else {
+            return Ok(());
+        };
+        let exe = std::env::current_exe()?;
+        let isolated = std::env::args_os().any(|s| s == "--isolated-test");
+        let settings = Settings::load(isolated, exe.clone())?;
+        let mut slots = Slot::start(&exe, &settings.value)?;
+        Slot::auto_start(&mut slots);
+        gpui_platform::application()
+            .with_assets(Art)
+            .run(move |cx| {
+                fonts(cx);
+                input::bind(cx);
+                let options = WindowOptions {
+                    titlebar: Some(TitlebarOptions {
+                        title: Some("ZstdDrive".into()),
+                        appears_transparent: true,
+                        ..Default::default()
+                    }),
+                    window_bounds: Some(WindowBounds::Windowed(Bounds::centered(
+                        None,
+                        size(px(808.), px(560.)),
+                        cx,
+                    ))),
+                    window_min_size: Some(size(px(440.), px(440.))),
+                    window_background: WindowBackgroundAppearance::Blurred,
+                    ..Default::default()
+                };
+                let task = cx.open_window(options, move |w, cx| {
+                    cx.new(|cx| Desktop::new(slots, settings, instance, w, cx))
+                });
+                cx.spawn(async move |cx| {
+                    if let Err(e) = task.await {
+                        native::alert(&format!("Window unavailable. {e}"));
+                        cx.update(|cx| cx.quit())
+                    }
+                })
+                .detach();
+                cx.activate(true);
+            });
+        Ok(())
+    }
+    impl Desktop {
+        fn new(
+            mut others: Vec<Slot>,
+            settings: Settings,
+            instance: native::Instance,
+            w: &mut Window,
+            cx: &mut Context<Self>,
+        ) -> Self {
+            let mut tray = native::Tray::new(w);
+            let (send, choices) = mpsc::channel();
+            let focus = cx.focus_handle();
+            w.focus(&focus, cx);
+            let weak = cx.weak_entity();
+            w.on_window_should_close(cx, move |w, cx| {
+                let _ = weak.update(cx, |s, cx| s.close(w, cx));
+                false
+            });
+            cx.spawn_in(w, async move |weak, cx| {
+                loop {
+                    cx.background_executor()
+                        .timer(Duration::from_millis(50))
+                        .await;
+                    if !matches!(
+                        cx.update(|w, cx| weak.update(cx, |s, cx| s.tick(w, cx))),
+                        Ok(Ok(()))
+                    ) {
+                        break;
+                    }
+                }
+            })
+            .detach();
+            let idx = others
+                .iter()
+                .position(|s| s.state.session.is_some() || s.state.blocked || !s.ready())
+                .unwrap_or_default();
+            let Slot {
+                controller,
+                mut state,
+                ..
+            } = others.remove(idx);
+            state.prefs = settings.value.appearance;
+            let letter = state.letter.clone();
+            let t = Theme::new(state.prefs);
+            w.set_background_appearance(t.background());
+            tray.update(&state.tooltip(), false);
+            Self {
+                controller,
+                instance,
+                tray,
+                send,
+                choices,
+                t,
+                state,
+                page: Page::Volumes,
+                bench: Default::default(),
+                modal: None,
+                selector: None,
+                settings,
+                others,
+                slot_epoch: 0,
+                anchors: std::array::from_fn(|_| ScrollHandle::new()),
+                path_width: 60,
+                exit_after_save: false,
+                path: cx.new(|cx| TextInput::new("", "Container path", cx)),
+                quota: cx.new(|cx| TextInput::new("2GiB", "Logical quota", cx)),
+                level: 3,
+                chunk: 64,
+                letter,
+                focus,
+                cancel_focus: cx.focus_handle(),
+                scroll: ScrollHandle::new(),
+                select_scroll: ScrollHandle::new(),
+                validation: None,
+                narrow: false,
+                stacked: false,
+                changed: Instant::now(),
+                popup: None,
+                opening: false,
+                explained: false,
+                hidden: false,
+                waiting: false,
+                picking: false,
+                slider: ScrollHandle::new(),
+                dragging: false,
+            }
+        }
+        fn close(&mut self, w: &mut Window, cx: &mut Context<Self>) {
+            if self.modal.is_some() || self.selector.is_some() {
+                self.dispatch(Do::Cancel, w, cx);
+                return;
+            }
+            if self.state.session.is_none()
+                && self.state.operation.is_none()
+                && !self.waiting
+                && !self.picking
+                && !self.bench.busy
+                && self.other_live().is_none()
+            {
+                self.quit(cx);
+                return;
+            }
+            if !self.tray.online {
+                self.validation=Some("The notification icon is unavailable. Keep this window open until the drive closes.".into());
+                cx.notify();
+                return;
+            }
+            if !self.explained {
+                self.tray.explain();
+                self.explained = true
+            }
+            self.hidden = true;
+            self.send_request(Request::Visible(false));
+            native::show(w, false);
+        }
+        fn quit(&mut self, cx: &mut Context<Self>) {
+            if self.settings.pending > 0 {
+                self.exit_after_save = true
+            } else {
+                cx.quit()
+            }
+        }
+        pub fn other_live(&self) -> Option<usize> {
+            self.others
+                .iter()
+                .position(|slot| slot.state.session.is_some() || !slot.ready())
+        }
+        fn update_tray(&mut self, style: bool) {
+            let mut active = std::iter::once(&self.state)
+                .chain(self.others.iter().map(|slot| &slot.state))
+                .filter(|s| s.session.is_some() || s.blocked);
+            let first = active.next().unwrap_or(&self.state);
+            let additional = active.count();
+            let title = if additional == 0 {
+                first.tooltip()
+            } else {
+                format!(
+                    "ZstdDrive · {} sessions · {}",
+                    additional + 1,
+                    first.tooltip().trim_start_matches("ZstdDrive · ")
+                )
+            };
+            self.tray.update(&title, style);
+        }
+        fn switch(&mut self, i: usize, w: &mut Window, cx: &mut Context<Self>) {
+            if self.waiting
+                || self.picking
+                || self.state.operation.is_some()
+                || self.modal.is_some()
+            {
+                return;
+            }
+            if let Some(slot) = self.others.get_mut(i) {
+                self.slot_epoch += 1;
+                if let Some(menu) = self.popup.take() {
+                    let _ = menu.update(cx, |m, w, _| m.dismiss(w));
+                }
+                std::mem::swap(&mut self.controller, &mut slot.controller);
+                std::mem::swap(&mut self.state, &mut slot.state);
+                self.state.prefs = self.settings.value.appearance;
+                self.letter = self.state.letter.clone();
+                self.update_tray(false);
+                self.goto(
+                    if self.state.session.is_some() {
+                        Page::Active
+                    } else {
+                        Page::Volumes
+                    },
+                    w,
+                    cx,
+                );
+                self.send_request(Request::Refresh);
+            }
+        }
+        fn configure(&mut self, next: Configuration) {
+            if let Err(e) = self.settings.save(next) {
+                self.validation = Some(e.to_string())
+            }
+        }
+        fn restore(&mut self, w: &mut Window) {
+            self.hidden = false;
+            native::show(w, true);
+            w.activate_window();
+            self.send_request(Request::Visible(true));
+        }
+        fn toggle_popup(&mut self, w: &mut Window, cx: &mut Context<Self>) {
+            if self.opening {
+                return;
+            }
+            if let Some(menu) = self.popup.take()
+                && menu.update(cx, |m, w, _| m.dismiss(w)).is_ok()
+            {
+                return;
+            }
+            self.send_request(Request::Refresh);
+            let rect = self.tray.placement(popup::height(&self.state, self.t));
+            self.opening = true;
+            let epoch = self.slot_epoch;
+            let task = popup::open(
+                self.state.clone(),
+                epoch,
+                self.t,
+                rect,
+                self.send.clone(),
+                cx,
+            );
+            cx.spawn_in(w, async move |weak, cx| {
+                let menu = task.await;
+                let _ = cx.update(|w, cx| {
+                    weak.update(cx, |s, cx| {
+                        s.opening = false;
+                        match menu {
+                            Ok(handle) if epoch != s.slot_epoch => {
+                                let _ = handle.update(cx, |m, w, _| m.dismiss(w));
+                            }
+                            Ok(handle) => s.popup = Some(handle),
+                            Err(_) => s.restore(w),
+                        }
+                    })
+                });
+            })
+            .detach();
+        }
+        fn tick(&mut self, w: &mut Window, cx: &mut Context<Self>) {
+            let events = native::events();
+            if self.bench.poll() {
+                cx.notify();
+            }
+            if self.settings.poll() {
+                if self.exit_after_save && self.settings.pending == 0 {
+                    self.exit_after_save = false;
+                    if self.settings.error.is_none() {
+                        cx.quit();
+                        return;
+                    }
+                }
+                cx.notify()
+            }
+            let mut others_changed = false;
+            for slot in &mut self.others {
+                if slot.poll() {
+                    others_changed = true;
+                    cx.notify()
+                }
+                if events & native::END != 0 {
+                    slot.controller
+                        .send(slot.state.generation, Request::EndSession)
+                }
+            }
+            if events & native::END != 0 {
+                self.send_request(Request::EndSession)
+            }
+            if events & native::SHOW != 0 || self.instance.requested() {
+                self.restore(w)
+            }
+            if events & native::MENU != 0 {
+                self.toggle_popup(w, cx)
+            }
+            let style = events & (native::STYLE | native::RESTART) != 0;
+            let latest = self.controller.latest();
+            if style || latest.is_some() || others_changed {
+                let mut appearance = style;
+                if let Some(mut next) = latest {
+                    next.prefs = self.settings.value.appearance;
+                    if next.done && self.other_live().is_none() {
+                        self.quit(cx);
+                        return;
+                    }
+                    if next.generation != self.state.generation {
+                        self.waiting = false
+                    }
+                    if next.session.is_none() && self.state.session.is_some() {
+                        self.modal = None;
+                        if matches!(self.page, Page::Active | Page::Details) {
+                            self.page = Page::Volumes
+                        }
+                    }
+                    if next.session.is_some() && self.state.session.is_none() {
+                        self.page = Page::Active
+                    }
+                    if next.session.as_ref().is_some_and(|s| !s.verified())
+                        && self.modal != Some(Decision::Forget)
+                    {
+                        self.modal = None
+                    }
+                    if next.selected.is_some()
+                        && next.operation.is_none()
+                        && next.error.is_none()
+                        && self.state.selected.as_ref().map(|v| &v.info.uuid)
+                            != next.selected.as_ref().map(|v| &v.info.uuid)
+                    {
+                        self.page = Page::Volumes;
+                        self.validation = None;
+                        self.scroll.set_offset(Point::default());
+                    }
+                    if self.letter.is_empty()
+                        || (next.session.is_some() && self.state.session.is_none())
+                    {
+                        self.letter = next.letter.clone()
+                    }
+                    if next.error.is_some()
+                        && self.state.operation.is_some()
+                        && self.page == Page::New
+                    {
+                        w.focus(&self.path.focus_handle(cx), cx)
+                    }
+                    appearance |= next.prefs != self.state.prefs;
+                    self.state = next;
+                }
+                if appearance {
+                    self.t = Theme::new(self.state.prefs);
+                    w.set_background_appearance(self.t.background())
+                }
+                self.update_tray(style);
+                if !self.tray.online && self.hidden {
+                    self.restore(w)
+                }
+                if let Some(menu) = self.popup {
+                    let rect =
+                        style.then(|| self.tray.placement(popup::height(&self.state, self.t)));
+                    if menu
+                        .update(cx, |m, w, cx| {
+                            if let Some(rect) = rect {
+                                native::popup(w, rect);
+                            }
+                            m.sync(&self.state, self.t, w, cx)
+                        })
+                        .is_err()
+                    {
+                        self.popup = None
+                    }
+                }
+                cx.notify()
+            }
+            while let Ok((action, generation, epoch)) = self.choices.try_recv() {
+                if epoch != self.slot_epoch
+                    || (action != Action::Show && generation != self.state.generation)
+                {
+                    continue;
+                }
+                if !matches!(action, Action::OpenDrive | Action::Refresh) {
+                    self.restore(w)
+                }
+                if self.modal.is_none() {
+                    self.dispatch(action.into(), w, cx)
+                }
+            }
+        }
+        fn send_request(&mut self, r: Request) {
+            if let Request::Visible(v) = r {
+                for slot in &self.others {
+                    slot.controller
+                        .send(slot.state.generation, Request::Visible(v))
+                }
+            }
+            if !matches!(
+                r,
+                Request::Visible(_) | Request::Refresh | Request::EndSession
+            ) {
+                if self.waiting {
+                    return;
+                }
+                self.waiting = true;
+            }
+            self.controller.send(self.state.generation, r)
+        }
+        fn goto(&mut self, page: Page, w: &mut Window, cx: &mut Context<Self>) {
+            self.page = page;
+            if page == Page::Benchmark && self.bench.drives.is_empty() {
+                self.bench.launch(None);
+            }
+            self.changed = Instant::now();
+            self.scroll.set_offset(Point::default());
+            self.selector = None;
+            self.modal = None;
+            self.validation = None;
+            w.focus(&self.focus, cx);
+        }
+        pub fn choices(&self, kind: Select) -> Vec<String> {
+            match kind {
+                Select::Level => (1..=9).map(|i| i.to_string()).collect(),
+                Select::Chunk => [16, 64, 128, 256]
+                    .iter()
+                    .map(|v| format!("{v} KiB"))
+                    .collect(),
+                Select::Letter => ('A'..='Z').rev().map(|c| format!("{c}:")).collect(),
+            }
+        }
+        pub fn current(&self, kind: Select) -> String {
+            match kind {
+                Select::Level => self.level.to_string(),
+                Select::Chunk => format!("{} KiB", self.chunk),
+                Select::Letter => self.letter.clone(),
+            }
+        }
+        fn picker(&mut self, open: bool, export: bool, w: &mut Window, cx: &mut Context<Self>) {
+            if self.picking {
+                return;
+            }
+            let generation = self.state.generation;
+            self.picking = true;
+            let dialog = cx.prompt_for_paths(PathPromptOptions {
+                files: open,
+                directories: !open,
+                multiple: false,
+                prompt: Some(
+                    if open {
+                        "Open container"
+                    } else if export {
+                        "Select export parent"
+                    } else {
+                        "Select parent directory"
+                    }
+                    .into(),
+                ),
+            });
+            cx.spawn_in(w, async move |weak, cx| {
+                let result = dialog.await;
+                let _ = cx.update(|w, cx| {
+                    weak.update(cx, |s, cx| {
+                        s.picking = false;
+                        if generation != s.state.generation {
+                            return;
+                        }
+                        match result {
+                            Ok(Ok(Some(paths))) if !paths.is_empty() => {
+                                let path = paths[0].clone();
+                                if open {
+                                    s.send_request(Request::Inspect(path))
+                                } else if export {
+                                    s.send_request(Request::Export(
+                                        path.join(format!(
+                                            "ZDrive export {}",
+                                            uuid::Uuid::new_v4()
+                                        )),
+                                    ))
+                                } else {
+                                    let value = path.join("ZDrive").join("scratch.zdrive");
+                                    s.path
+                                        .update(cx, |p, cx| p.set(&value.to_string_lossy(), w, cx));
+                                    w.focus(&s.path.focus_handle(cx), cx)
+                                }
+                            }
+                            Ok(Ok(_)) => {}
+                            _ => {
+                                s.validation = Some(
+                                    "The Windows file picker could not open. Try again.".into(),
+                                )
+                            }
+                        }
+                        cx.notify()
+                    })
+                });
+            })
+            .detach();
+        }
+        fn submit(&mut self, w: &mut Window, cx: &mut Context<Self>) {
+            let path = PathBuf::from(self.path.read(cx).content.as_ref());
+            if !path.is_absolute()
+                || !path
+                    .extension()
+                    .is_some_and(|e| e.eq_ignore_ascii_case("zdrive"))
+            {
+                self.validation = Some("Enter a new absolute .zdrive path.".into());
+                w.focus(&self.path.focus_handle(cx), cx);
+                return;
+            }
+            match offline::quota(&self.quota.read(cx).content) {
+                Ok(quota) => self.send_request(Request::Create(offline::Create {
+                    path,
+                    quota,
+                    chunk_kib: self.chunk,
+                    level: self.level,
+                })),
+                Err(e) => {
+                    self.validation = Some(e.to_string());
+                    w.focus(&self.quota.focus_handle(cx), cx)
+                }
+            }
+        }
+        pub fn dispatch(&mut self, d: Do, w: &mut Window, cx: &mut Context<Self>) {
+            use Do::*;
+            if let Run(a) = d
+                && self.state.reason(a).is_some()
+            {
+                return;
+            }
+            self.validation = None;
+            match d {
+                Run(Action::Show | Action::Progress) => self.goto(
+                    if self.state.session.is_some() {
+                        Page::Active
+                    } else {
+                        Page::Volumes
+                    },
+                    w,
+                    cx,
+                ),
+                Run(Action::OpenContainer) => self.picker(true, false, w, cx),
+                Run(Action::New) => self.goto(Page::New, w, cx),
+                Run(Action::Recovery) => self.goto(Page::Recovery, w, cx),
+                Run(Action::Settings) => self.goto(Page::Settings, w, cx),
+                Run(Action::ChooseDrive) => self.goto(Page::Volumes, w, cx),
+                Run(Action::Mount) => self.send_request(Request::Mount(self.letter.clone())),
+                Run(Action::Check) => self.send_request(Request::Check),
+                Run(Action::Inspect) => {
+                    if let Some(v) = &self.state.selected {
+                        self.send_request(Request::Inspect(v.path.clone()))
+                    }
+                }
+                Run(Action::Export) => self.picker(false, true, w, cx),
+                Run(Action::OpenDrive) => self.send_request(Request::Open),
+                Run(Action::Exit) if self.state.session.is_none() => {
+                    if let Some(i) = self.other_live() {
+                        self.switch(i, w, cx);
+                        self.validation =
+                            Some("Close the remaining active drive before exit.".into())
+                    } else if !self.waiting && !self.picking {
+                        self.quit(cx)
+                    }
+                }
+                Run(a @ (Action::Stop | Action::Exit | Action::Forget)) => {
+                    self.modal = Some(match a {
+                        Action::Stop => Decision::Stop,
+                        Action::Exit => Decision::Exit,
+                        _ => Decision::Forget,
+                    });
+                    w.focus(&self.cancel_focus, cx);
+                }
+                Run(Action::Refresh) => self.send_request(Request::Refresh),
+                Run(Action::Details) => self.goto(Page::Details, w, cx),
+                Nav(page) => self.goto(page, w, cx),
+                Close => self.close(w, cx),
+                Min => w.minimize_window(),
+                Max => w.zoom_window(),
+                Cancel => {
+                    self.selector = None;
+                    self.modal = None;
+                    w.focus(&self.focus, cx)
+                }
+                Confirm => {
+                    let decision = self.modal.take();
+                    w.focus(&self.focus, cx);
+                    if let Some(what) = decision {
+                        if what == Decision::Forget {
+                            self.send_request(Request::Forget)
+                        } else if self.state.reason(Action::Stop).is_none() {
+                            self.goto(Page::Active, w, cx);
+                            self.send_request(Request::Stop(
+                                what == Decision::Exit && self.other_live().is_none(),
+                            ))
+                        }
+                    }
+                }
+                Create => self.submit(w, cx),
+                Browse => self.picker(false, false, w, cx),
+                Manifest => {
+                    if let Some(path) = &self.state.manifest {
+                        cx.open_with_system(path)
+                    }
+                }
+                Copy => {
+                    let path = if matches!(self.page, Page::Active | Page::Details)
+                        || self.state.selected.is_none()
+                    {
+                        self.state.session.as_ref().map(|s| &s.id.path)
+                    } else {
+                        self.state.selected.as_ref().map(|v| &v.path)
+                    };
+                    if let Some(path) = path {
+                        cx.write_to_clipboard(ClipboardItem::new_string(
+                            path.to_string_lossy().into_owned(),
+                        ));
+                    }
+                }
+                Reset | Motion | Transparency | Opacity(_) => {
+                    let mut p = self.state.prefs;
+                    match d {
+                        Reset => p = Preferences::default(),
+                        Motion => p.reduce_motion = !p.reduce_motion,
+                        Transparency => p.reduce_transparency = !p.reduce_transparency,
+                        Opacity(delta) => {
+                            p.opacity = (i16::from(p.opacity) + delta).clamp(60, 100) as u8
+                        }
+                        _ => unreachable!(),
+                    }
+                    self.state.prefs = p;
+                    self.t = Theme::new(p);
+                    w.set_background_appearance(self.t.background());
+                    let mut next = self.settings.value.clone();
+                    next.appearance = p;
+                    self.configure(next)
+                }
+                GlobalGpu | VolumeGpu(..) => {
+                    let mut next = self.settings.value.clone();
+                    if let VolumeGpu(id, override_gpu) = d {
+                        if let Some(value) = override_gpu {
+                            next.gpu_overrides.insert(id, value);
+                        } else {
+                            next.gpu_overrides.remove(&id);
+                        }
+                    } else {
+                        next.gpu_enabled = !next.gpu_enabled;
+                    }
+                    self.configure(next.clone());
+                    self.controller
+                        .send(self.state.generation, Request::Decoder(next.clone()));
+                    for slot in &self.others {
+                        slot.controller
+                            .send(slot.state.generation, Request::Decoder(next.clone()));
+                    }
+                }
+                Disk(letter) => self.bench.chosen = Some(letter),
+                TestDisk(letter) => {
+                    self.bench.chosen = Some(letter);
+                    self.goto(Page::Benchmark, w, cx);
+                }
+                Rescan => self.bench.launch(None),
+                RunBench => {
+                    if let Some(l) = self.bench.chosen {
+                        self.bench.launch(Some(l));
+                    }
+                }
+                Startup => {
+                    let mut next = self.settings.value.clone();
+                    next.start_with_windows = !next.start_with_windows;
+                    self.configure(next)
+                }
+                Switch(i) => self.switch(i, w, cx),
+                RemoveAuto(i) => {
+                    let mut next = self.settings.value.clone();
+                    if i < next.auto_mount.len() {
+                        next.auto_mount.remove(i);
+                        self.configure(next)
+                    }
+                }
+                Auto(active) => {
+                    let item = if active {
+                        self.state
+                            .session
+                            .as_ref()
+                            .filter(|s| s.verified())
+                            .map(|s| AutoMount {
+                                path: s.id.path.clone(),
+                                uuid: s.id.uuid,
+                                drive: s.id.drive.clone(),
+                            })
+                    } else {
+                        self.state.selected.as_ref().map(|v| AutoMount {
+                            path: v.path.clone(),
+                            uuid: v.info.uuid,
+                            drive: self.letter.clone(),
+                        })
+                    };
+                    if let Some(v) = item {
+                        let mut next = self.settings.value.clone();
+                        let exact = next.auto_mount.contains(&v);
+                        next.auto_mount
+                            .retain(|a| a.uuid != v.uuid || a.path != v.path);
+                        if !exact {
+                            next.auto_mount.push(v)
+                        }
+                        self.configure(next);
+                    }
+                }
+                Pick(kind) => {
+                    let i = self
+                        .choices(kind)
+                        .iter()
+                        .position(|x| x == &self.current(kind))
+                        .unwrap_or_default();
+                    self.selector = Some((kind, i));
+                    self.select_scroll.scroll_to_item(i);
+                    w.focus(&self.focus, cx);
+                }
+                Accept(i) => {
+                    if let Some((kind, _)) = self.selector.take() {
+                        match kind {
+                            Select::Level => self.level = i as u8 + 1,
+                            Select::Chunk => self.chunk = [16, 64, 128, 256][i],
+                            Select::Letter => self.letter = self.choices(kind)[i].clone(),
+                        }
+                        w.focus(&self.focus, cx);
+                    }
+                }
+            }
+            cx.notify();
+        }
+        pub fn key(&mut self, e: &KeyDownEvent, w: &mut Window, cx: &mut Context<Self>) {
+            let k = e.keystroke.key.as_str();
+            if k == "escape" && (self.modal.is_some() || self.selector.is_some()) {
+                self.dispatch(Do::Cancel, w, cx);
+                return;
+            }
+            if let Some((kind, i)) = self.selector {
+                let n = self.choices(kind).len();
+                let j = match k {
+                    "up" => (i + n - 1) % n,
+                    "down" => (i + 1) % n,
+                    "home" => 0,
+                    "end" => n - 1,
+                    "enter" | "space" if !e.is_held => return self.dispatch(Do::Accept(i), w, cx),
+                    "tab" => return self.dispatch(Do::Cancel, w, cx),
+                    _ => return,
+                };
+                self.selector = Some((kind, j));
+                self.select_scroll.scroll_to_item(j);
+                cx.notify();
+                return;
+            }
+            if k == "tab" {
+                if e.keystroke.modifiers.shift {
+                    w.focus_prev(cx)
+                } else {
+                    w.focus_next(cx)
+                }
+            }
+            if self.modal.is_some() || e.is_held {
+                return;
+            }
+            if k == "menu" || (k == "f10" && e.keystroke.modifiers.shift) {
+                self.toggle_popup(w, cx)
+            }
+            if k == "f5" {
+                self.send_request(Request::Refresh)
+            }
+            if e.keystroke.modifiers.control && k == "o" {
+                self.dispatch(Action::OpenContainer.into(), w, cx)
+            }
+            if e.keystroke.modifiers.control && k == "n" {
+                self.dispatch(Action::New.into(), w, cx)
+            }
+        }
+    }
+}

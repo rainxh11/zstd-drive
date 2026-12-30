@@ -1,0 +1,655 @@
+//! One serialized pipe owner. A separate, single offline slot keeps long checks
+//! and manifest streaming independent of process observation.
+use crate::{offline::*, *};
+use anyhow::{Context, Result, ensure};
+use std::{
+    fs::{self, File},
+    io::Write,
+    path::{Path, PathBuf},
+    process::Stdio,
+    sync::{
+        Arc,
+        atomic::{AtomicBool, Ordering::Relaxed},
+        mpsc::{self, Receiver, Sender},
+    },
+    time::{Duration, Instant, SystemTime},
+};
+use uuid::Uuid;
+use zd_platform as os;
+
+#[derive(Debug)]
+pub enum Request {
+    Decoder(crate::Configuration),
+    Create(Create),
+    Inspect(PathBuf),
+    Check,
+    Export(PathBuf),
+    Mount(String),
+    Open,
+    Stop(bool),
+    Refresh,
+    Forget,
+    Visible(bool),
+    EndSession,
+    Auto(crate::AutoMount),
+}
+impl Request {
+    fn action(&self) -> Option<Action> {
+        Some(match self {
+            Self::Create(_) => Action::New,
+            Self::Inspect(_) => Action::OpenContainer,
+            Self::Check => Action::Check,
+            Self::Export(_) => Action::Export,
+            Self::Mount(_) => Action::Mount,
+            Self::Open => Action::OpenDrive,
+            Self::Stop(_) => Action::Stop,
+            Self::Forget => Action::Forget,
+            _ => return None,
+        })
+    }
+}
+enum Outcome {
+    Selected(Volume),
+    Checked(Report),
+    Exported(u64),
+}
+enum Event {
+    User(u64, Request),
+    Finished(u64, Result<Outcome>),
+}
+pub struct Controller {
+    tx: Sender<Event>,
+    updates: Receiver<Snapshot>,
+    cancel: Arc<AtomicBool>,
+    refresh: Arc<AtomicBool>,
+}
+impl Drop for Controller {
+    fn drop(&mut self) {
+        self.cancel.store(true, Relaxed);
+    }
+}
+impl Controller {
+    pub fn start() -> Result<Self> {
+        let dir = PathBuf::from(
+            std::env::var_os("LOCALAPPDATA").context("Local application directory unavailable")?,
+        )
+        .join("50LAB ZDrive");
+        let exe = std::env::current_exe()?;
+        Self::with_paths(
+            dir,
+            exe.with_file_name("zd-windows.exe"),
+            exe.with_file_name("zdrive.exe"),
+        )
+    }
+    pub fn with_paths(dir: PathBuf, host: PathBuf, cli: PathBuf) -> Result<Self> {
+        let (tx, rx) = mpsc::channel();
+        let (out, updates) = mpsc::channel();
+        let cancel = Arc::new(AtomicBool::new(false));
+        let refresh = Arc::new(AtomicBool::new(false));
+        let worker = Worker {
+            config: Default::default(),
+            apply_decoder: false,
+            dir,
+            host,
+            cli,
+            tx: tx.clone(),
+            out,
+            cancel: cancel.clone(),
+            refresh: refresh.clone(),
+            state: Snapshot::default(),
+            process: None,
+            mapping: None,
+            visible: true,
+            phase_since: Instant::now(),
+            next: Instant::now(),
+            backoff: 100,
+            record: PathBuf::new(),
+            operation: 0,
+            diagnostic: None,
+        };
+        std::thread::Builder::new()
+            .name("zdrive-control".into())
+            .spawn(move || worker.run(rx))?;
+        Ok(Self {
+            tx,
+            updates,
+            cancel,
+            refresh,
+        })
+    }
+    pub fn send(&self, generation: u64, req: Request) {
+        if matches!(req, Request::Refresh) && self.refresh.swap(true, Relaxed) {
+            return;
+        }
+        let _ = self.tx.send(Event::User(generation, req));
+    }
+    pub fn latest(&self) -> Option<Snapshot> {
+        self.updates.try_iter().last()
+    }
+    pub(crate) fn initial(&self) -> Result<Snapshot> {
+        Ok(self.updates.recv_timeout(Duration::from_secs(5))?)
+    }
+}
+fn save(dir: &Path, path: &Path, value: &impl serde::Serialize) -> Result<()> {
+    let temp = dir.join(format!("{}.tmp", Uuid::new_v4()));
+    let mut file = File::create_new(&temp)?;
+    file.write_all(&serde_json::to_vec(value)?)?;
+    file.sync_all()?;
+    drop(file);
+    os::publish_record(&temp, path)
+}
+fn issue(host: &Path) -> Option<String> {
+    if !host.is_file() {
+        return Some("Missing zd-windows.exe. Extract the complete package to mount.".into());
+    }
+    os::runtime_path().err().map(|e| e.to_string())
+}
+fn suggest() -> String {
+    ('D'..='Z')
+        .rev()
+        .chain(['B', 'A'])
+        .find_map(|c| os::free_drive(&format!("{c}:")).ok())
+        .unwrap_or_default()
+}
+
+struct Worker {
+    config: crate::Configuration,
+    apply_decoder: bool,
+    dir: PathBuf,
+    host: PathBuf,
+    cli: PathBuf,
+    record: PathBuf,
+    tx: Sender<Event>,
+    out: Sender<Snapshot>,
+    cancel: Arc<AtomicBool>,
+    refresh: Arc<AtomicBool>,
+    state: Snapshot,
+    process: Option<os::Process>,
+    mapping: Option<os::SessionDrive>,
+    visible: bool,
+    phase_since: Instant,
+    next: Instant,
+    backoff: u64,
+    operation: u64,
+    diagnostic: Option<PathBuf>,
+}
+impl Worker {
+    fn init(&mut self) -> Result<()> {
+        os::private_dir(&self.dir)?;
+        self.record = self
+            .dir
+            .join(format!("session-{}.json", os::session_number()?));
+        self.state.runtime_issue = issue(&self.host);
+        self.state.letter = suggest();
+        if self.record.try_exists()? {
+            let id: Record = serde_json::from_slice(&fs::read(os::plain_path(&self.record)?)?)?;
+            id.validate()?;
+            ensure!(
+                id.exe == self.host,
+                "Launch the original package at {} to reconnect.",
+                id.exe.display()
+            );
+            let pid = id.process;
+            self.state.letter = id.drive.clone();
+            self.state.session = Some(Session::new(id, None));
+            if let Some((pid, created)) = pid {
+                self.process = Some(
+                    os::Process::reopen(pid, &self.host, Some(created))
+                        .context("Previous exit unverified. Preserve the backing directory.")?,
+                );
+            }
+        }
+        Ok(())
+    }
+    fn publish(&self) {
+        let _ = self.out.send(self.state.clone());
+    }
+    fn run(mut self, rx: Receiver<Event>) {
+        if let Err(e) = self.init() {
+            self.state.blocked = true;
+            self.state.error = Some(format!(
+                "Cannot verify saved session. {e:#} Inspect a known drive with zdrive stats <letter>: --json. No mount was adopted."
+            ));
+            if let Some(s) = &mut self.state.session {
+                s.fail("Previous exit unverified".into());
+            }
+        }
+        self.publish();
+        while !self.cancel.load(Relaxed) {
+            if let Ok(event) = rx.recv_timeout(Duration::from_millis(80)) {
+                if let Err(e) = self.handle(event) {
+                    self.state.error = Some(format!("{e:#}"))
+                }
+                self.publish();
+            }
+            if self.state.session.is_some()
+                && !self.state.blocked
+                && let Err(e) = self.tick()
+            {
+                if let Some(s) = &mut self.state.session {
+                    s.fail(format!("{e:#}"))
+                }
+                self.next = Instant::now() + Duration::from_secs(2);
+                self.publish();
+            }
+        }
+    }
+    fn handle(&mut self, event: Event) -> Result<()> {
+        let (generation, request) = match event {
+            Event::Finished(n, result) => {
+                if n != self.operation || self.state.operation.is_none() {
+                    return Ok(());
+                }
+                self.state.operation = None;
+                self.state.generation += 1;
+                match result? {
+                    Outcome::Selected(v) => {
+                        self.state.selected = Some(v);
+                        self.state.report = None;
+                        self.state.manifest = None;
+                        self.state.runtime_issue = issue(&self.host);
+                        if self.state.letter.is_empty() {
+                            self.state.letter = suggest()
+                        }
+                    }
+                    Outcome::Checked(report) => self.state.report = Some(report),
+                    Outcome::Exported(count) => {
+                        self.state.notice = Some(format!("Export complete · {count} entries."))
+                    }
+                }
+                return Ok(());
+            }
+            Event::User(generation, req) => (generation, req),
+        };
+        match request {
+            Request::Decoder(config) => {
+                self.config = config;
+                self.apply_decoder = true;
+                self.next = Instant::now();
+                return Ok(());
+            }
+            Request::Visible(v) => {
+                self.visible = v;
+                if v {
+                    self.next = Instant::now()
+                }
+                return Ok(());
+            }
+            Request::Refresh => {
+                self.refresh.store(false, Relaxed);
+                self.next = Instant::now();
+                self.state.runtime_issue = issue(&self.host);
+                if self.state.blocked
+                    && self.process.is_none()
+                    && !self.record.as_os_str().is_empty()
+                {
+                    self.state.session = None;
+                    self.init()?;
+                    self.state.blocked = false;
+                    self.state.error = None;
+                }
+                return Ok(());
+            }
+            Request::EndSession => {
+                if self.state.session.as_ref().is_some_and(Session::verified) {
+                    return self.control(true, false);
+                }
+                return Ok(());
+            }
+            _ => {}
+        }
+        if generation != self.state.generation {
+            return Ok(());
+        }
+        if let Some(reason) = request.action().and_then(|a| self.state.reason(a)) {
+            anyhow::bail!("{reason}")
+        }
+        self.state.generation += 1;
+        self.state.error = None;
+        self.state.notice = None;
+        match request {
+            Request::Auto(entry) => {
+                ensure!(
+                    !self.state.blocked
+                        && self.state.session.is_none()
+                        && self.state.operation.is_none(),
+                    "An existing session needs attention."
+                );
+                self.state.letter = entry.drive.clone();
+                let drive = os::free_drive(&entry.drive)?;
+                os::backing(&entry.path, false)?;
+                compatible(&self.cli)?;
+                let v = inspect(&self.cli, &entry.path)?;
+                ensure!(
+                    v.info.uuid == entry.uuid,
+                    "Auto-mount refused. The volume UUID changed."
+                );
+                self.state.selected = Some(v);
+                self.mount(&drive)
+            }
+            Request::Mount(d) => self.mount(&d),
+            Request::Open => self.control(false, false),
+            Request::Stop(exit) => self.control(true, exit),
+            Request::Forget => {
+                ensure!(
+                    self.process.is_none() && !self.record.as_os_str().is_empty(),
+                    "Cannot discard a supervised process."
+                );
+                if let Some(s) = &self.state.session {
+                    compatible(&self.cli)?;
+                    let v = inspect(&self.cli, &s.id.path)
+                        .context("Cannot confirm offline access. Close the original host first.")?;
+                    ensure!(v.info.uuid == s.id.uuid, "The original path has changed.");
+                    self.state.selected = Some(v);
+                }
+                fs::rename(
+                    &self.record,
+                    self.dir.join(format!("unresolved-{}.json", Uuid::new_v4())),
+                )?;
+                self.state.blocked = false;
+                self.state.session = None;
+                self.state.notice=Some("Saved session set aside. Previous exit unverified. Preserve the directory and check a copy.".into());
+                Ok(())
+            }
+            other => self.offline(other),
+        }
+    }
+
+    fn offline(&mut self, request: Request) -> Result<()> {
+        let selected = self.state.selected.clone();
+        let cli = self.cli.clone();
+        let manifest = self.dir.join(format!("export-{}.jsonl", Uuid::new_v4()));
+        let label = match &request {
+            Request::Create(_) => "Creating volume…",
+            Request::Inspect(_) => "Inspecting volume…",
+            Request::Check => {
+                self.state.report = None;
+                "Checking volume…"
+            }
+            Request::Export(_) => {
+                ensure!(
+                    !self.record.as_os_str().is_empty(),
+                    "Private manifest directory unavailable."
+                );
+                self.state.manifest = Some(manifest.clone());
+                "Exporting files…"
+            }
+            _ => anyhow::bail!("Invalid offline request"),
+        };
+        let tx = self.tx.clone();
+        self.operation += 1;
+        let id = self.operation;
+        std::thread::Builder::new().name("zdrive-offline".into()).spawn(move||{
+            let result=(||{
+                compatible(&cli)?;
+                match request {
+                    Request::Create(spec)=>Ok(Outcome::Selected(create(&cli,spec)?)),
+                    Request::Inspect(path)=>Ok(Outcome::Selected(inspect(&cli,&path)?)),
+                    _=>{
+                        let v=selected.context("No closed volume selected.")?;
+                        let current=inspect(&cli,&v.path)?;
+                        ensure!(current.info.uuid==v.info.uuid,"Container changed. Inspect it again.");
+                        match request {
+                            Request::Check=>Ok(Outcome::Checked(check(&cli,&v.path)?)),
+                            Request::Export(to)=>Ok(Outcome::Exported(export(&cli,&v.path,&to,&manifest)
+                                .context("Export incomplete. Keep any partial files and manifest. Retry to a fresh folder.")?)),
+                            _=>unreachable!(),
+                        }
+                    }
+                }
+            })();
+            let _=tx.send(Event::Finished(id,result));
+        })?;
+        self.state.operation = Some(label.into());
+        Ok(())
+    }
+    fn mount(&mut self, d: &str) -> Result<()> {
+        let v = self
+            .state
+            .selected
+            .as_ref()
+            .context("Inspect a closed volume first.")?;
+        self.state.letter = d.into();
+        let drive = os::free_drive(d).context("Choose a free drive letter.")?;
+        compatible(&self.cli)?;
+        os::runtime_path()?;
+        os::backing(&v.path, false)
+            .context("Check the volume owner and private NTFS directory.")?;
+        let id = Record {
+            schema: 1,
+            path: v.path.clone(),
+            uuid: v.info.uuid,
+            drive,
+            mount_id: Uuid::new_v4(),
+            exe: self.host.clone(),
+            process: None,
+        };
+        let mut cmd = native(&self.host)?;
+        ensure!(
+            !self.record.try_exists()?,
+            "Unresolved controller record. Restart the desktop."
+        );
+        let log = self.dir.join(format!("host-{}.log", id.mount_id));
+        cmd.arg("mount-managed")
+            .arg(&id.path)
+            .arg(&id.drive)
+            .arg("--expect-uuid")
+            .arg(id.uuid.to_string())
+            .arg("--mount-id")
+            .arg(id.mount_id.to_string())
+            .args(["--gpu", self.config.decoder(id.uuid)])
+            .stdout(Stdio::null())
+            .stderr(File::create_new(&log)?);
+        save(&self.dir, &self.record, &id)?;
+        let child = match cmd.spawn() {
+            Ok(c) => c,
+            Err(e) => {
+                fs::remove_file(&self.record)?;
+                return Err(e.into());
+            }
+        };
+        self.diagnostic = Some(log);
+        let mut s = Session::new(id, Some(v.info.clone()));
+        self.process = os::Process::child(child).ok();
+        s.id.process = self.process.as_ref().map(|p| (p.pid, p.created));
+        self.state.session = Some(s);
+        self.state.selected = None;
+        self.state.report = None;
+        self.state.manifest = None;
+        self.phase_since = Instant::now();
+        self.next = self.phase_since;
+        self.backoff = 100;
+        save(
+            &self.dir,
+            &self.record,
+            &self.state.session.as_ref().unwrap().id,
+        )
+        .context("Host started. Pending identity retained on disk.")
+    }
+
+    fn sample(&mut self) -> Result<()> {
+        let s = self.state.session.as_mut().context("No active session")?;
+        let client = os::Client::connect(&s.id.drive)?;
+        let candidate = if self.process.is_none() {
+            ensure!(s.id.process.is_none(), "Unverified recorded process");
+            Some(os::Process::reopen(client.server(), &s.id.exe, None)?)
+        } else {
+            None
+        };
+        let p = self
+            .process
+            .as_ref()
+            .or(candidate.as_ref())
+            .context("Missing process")?;
+        let server = client.server();
+        let mapping = os::SessionDrive::capture(&s.id.drive)?;
+        let reply = client.exchange(p, "stats", &self.cancel)?;
+        let stats: Stats = serde_json::from_str(&reply).context("Invalid managed host reply")?;
+        stats.verify(&s.id, server, (p.pid, p.created))?;
+        ensure!(
+            p.exit()?.is_none()
+                && mapping.matches()
+                && self.mapping.as_ref().is_none_or(os::SessionDrive::matches),
+            "Drive or process changed"
+        );
+        if let Some(p) = candidate {
+            s.id.process = Some((p.pid, p.created));
+            self.process = Some(p);
+            save(&self.dir, &self.record, &s.id)?;
+        }
+        self.mapping = Some(mapping);
+        if self.apply_decoder {
+            let mode = self.config.decoder(s.id.uuid);
+            if stats.gpu.requested != mode && !stats.gpu.requested.is_empty() {
+                let message = format!("gpu-managed {} {} {mode}", s.id.uuid, s.id.mount_id);
+                let host = self.process.as_ref().context("Missing process")?;
+                let reply =
+                    os::Client::connect(&s.id.drive)?.exchange(host, &message, &self.cancel)?;
+                ensure!(
+                    reply == "updated",
+                    "Decoder change rejected. Remount to apply."
+                );
+            }
+            self.apply_decoder = false;
+        }
+        s.sample(stats, SystemTime::now());
+        Ok(())
+    }
+
+    fn control(&mut self, stop: bool, exit: bool) -> Result<()> {
+        let before = self.sample();
+        let s = self.state.session.as_mut().context("No drive")?;
+        if let Err(e) = before {
+            s.fail(format!("{e:#}"));
+            return Ok(());
+        }
+        let p = self.process.as_ref().context("Missing process")?;
+        if stop {
+            ensure!(s.stopping(exit), "Stop already in progress");
+            self.publish();
+            let s = self.state.session.as_mut().unwrap();
+            let reply = os::Client::connect(&s.id.drive).and_then(|client| {
+                client.exchange(
+                    p,
+                    &format!("stop-managed {} {}", s.id.uuid, s.id.mount_id),
+                    &self.cancel,
+                )
+            });
+            match reply {
+                Ok(reply) => s.reply(&reply),
+                Err(e) => s.fail(format!("Stop unconfirmed. {e:#} Refresh status.")),
+            }
+            self.phase_since = Instant::now();
+        } else {
+            ensure!(s.can_open(), "Storage error. Inspect details and unmount.");
+            let explorer =
+                PathBuf::from(std::env::var_os("SystemRoot").context("Windows directory missing")?)
+                    .join("explorer.exe");
+            let mut cmd = native(&explorer)?;
+            ensure!(
+                p.exit()?.is_none() && self.mapping.as_ref().is_some_and(os::SessionDrive::matches),
+                "Drive no longer available"
+            );
+            cmd.arg(format!("{}\\", s.id.drive)).spawn()?;
+        }
+        Ok(())
+    }
+    fn tick(&mut self) -> Result<()> {
+        if let Some(p) = &self.process
+            && let Some(code) = p.exit()?
+        {
+            self.finish(code)?;
+            self.publish();
+            return Ok(());
+        }
+        let phase = self.state.session.as_ref().unwrap().phase;
+        let elapsed = self.phase_since.elapsed();
+        if phase == Phase::Draining {
+            ensure!(
+                elapsed < Duration::from_secs(15),
+                "Shutdown timed out. Still watching the original host."
+            );
+            return Ok(());
+        }
+        if Instant::now() < self.next {
+            return Ok(());
+        }
+        self.next = Instant::now() + Duration::from_secs(if self.visible { 1 } else { 3 });
+        if let Err(e) = self.sample() {
+            if matches!(phase, Phase::Starting | Phase::Waiting) {
+                if elapsed >= Duration::from_secs(15) {
+                    let s = self.state.session.as_mut().unwrap();
+                    s.phase = Phase::Waiting;
+                    s.reason = Some(format!(
+                        "Status unavailable. {e:#} Refresh status or inspect the known drive with zdrive stats {} --json.",
+                        s.id.drive
+                    ));
+                    if self.process.is_none() {
+                        self.state.blocked = true;
+                    }
+                }
+                self.next = Instant::now() + Duration::from_millis(self.backoff);
+                self.backoff = (self.backoff * 2).min(2000);
+            } else {
+                return Err(e);
+            }
+        }
+        self.publish();
+        Ok(())
+    }
+    fn finish(&mut self, code: u32) -> Result<()> {
+        let s = self.state.session.take().unwrap();
+        self.process = None;
+        self.mapping = None;
+        self.state.generation += 1;
+        let closure = s.closed(code, os::free_drive(&s.id.drive).is_ok());
+        match closure {
+            Closure::Exit => self.state.done = true,
+            Closure::Offline => {
+                self.state.notice = Some("Drive closed. The container remains on disk.".into())
+            }
+            Closure::Reassigned => {
+                self.state.error = Some(
+                    "Host exited but the drive letter is occupied. Do not use its new mapping."
+                        .into(),
+                )
+            }
+            Closure::Failed => {
+                let text = self
+                    .diagnostic
+                    .take()
+                    .and_then(|p| File::open(p).ok())
+                    .and_then(|file| {
+                        use std::io::Read;
+                        let mut text = String::new();
+                        file.take(4096).read_to_string(&mut text).ok()?;
+                        Some(text)
+                    })
+                    .unwrap_or_default();
+                self.state.error = Some(format!(
+                    "Host exited ({code}). Clean shutdown unverified. Check ownership, format and drive availability. Preserve the directory and verify a copy. {text}"
+                ));
+            }
+        }
+        if self.state.selected.is_none()
+            && let Some(mut info) = s.info
+        {
+            info.clean = matches!(closure, Closure::Exit | Closure::Offline);
+            self.state.selected = Some(Volume {
+                path: s.id.path,
+                info,
+            });
+        } else if self.state.selected.is_none() {
+            self.state.notice = Some(format!(
+                "Inspect the closed volume before recovery. {}",
+                s.id.path.display()
+            ));
+        }
+        if let Err(e) = fs::remove_file(&self.record) {
+            self.state.done = false;
+            self.state.blocked = true;
+            return Err(e.into());
+        }
+        Ok(())
+    }
+}

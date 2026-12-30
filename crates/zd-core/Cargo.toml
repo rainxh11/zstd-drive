@@ -1,0 +1,15 @@
+[package]
+name = "zd-core"
+edition.workspace = true
+version.workspace = true
+publish.workspace = true
+
+[dependencies]
+zd-store={path="../zd-store"}
+zd-codec={path="../zd-codec"}
+serde.workspace=true
+[dev-dependencies]
+tempfile.workspace=true
+[features]
+directstorage=[]
+compute=[]

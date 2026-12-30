@@ -1,0 +1,17 @@
+[package]
+name = "zd-windows"
+version.workspace = true
+edition.workspace = true
+publish.workspace = true
+
+[target.'cfg(windows)'.dependencies]
+winfsp = "=0.13.3"
+windows-sys.workspace = true
+anyhow.workspace = true
+ctrlc = "3"
+zd-platform = {path="../zd-platform"}
+zd-core={path="../zd-core"}
+serde_json.workspace=true
+[features]
+directstorage=["zd-core/directstorage"]
+compute=["zd-core/compute"]

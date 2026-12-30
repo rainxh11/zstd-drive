@@ -1,0 +1,277 @@
+use anyhow::{Context, Result, ensure};
+use clap::{Parser, Subcommand};
+use serde_json::json;
+use std::{
+    fs,
+    io::Write,
+    path::{Path, PathBuf},
+};
+use zd_core as z;
+#[cfg(windows)]
+mod bench;
+
+#[derive(Parser)]
+#[command(
+    name = "zdrive",
+    version,
+    about = "50LAB ZDrive • experimental single-owner compressed scratch storage",
+    after_help = "Direct execution on session drives is unqualified. No streams, links, reparse points, EAs, custom ACLs or physical reservations. Keep independent originals. WinFsp - Windows File System Proxy, Copyright (C) Bill Zissimopoulos https://github.com/winfsp/winfsp"
+)]
+struct Cli {
+    #[command(subcommand)]
+    command: Cmd,
+}
+#[derive(Subcommand)]
+enum Cmd {
+    /// Format a new file. Its parent must be private or absent.
+    Create {
+        path: PathBuf,
+        #[arg(long,default_value="2GiB",value_parser=size)]
+        quota: u64,
+        #[arg(long,default_value="64KiB",value_parser=size)]
+        chunk: u64,
+        #[arg(long, default_value_t = 3)]
+        level: i32,
+    },
+    /// Run in foreground until unmounted or Ctrl+C.
+    Mount {
+        path: PathBuf,
+        #[arg(long)]
+        drive: String,
+        #[arg(long)]
+        raw: bool,
+        #[arg(long,default_value="off",value_parser=["off","shadow","auto"])]
+        gpu: String,
+        #[arg(long)]
+        adaptive: bool,
+        #[arg(long, allow_hyphen_values = true)]
+        fixed_level: Option<i32>,
+        #[arg(long)]
+        scratch_root: Vec<String>,
+        #[arg(long)]
+        cargo_root: Vec<String>,
+        #[arg(long)]
+        dense_root: Vec<String>,
+        #[arg(long, default_value_t = 0)]
+        maintenance: u8,
+    },
+    Stats {
+        drive: String,
+        #[arg(long)]
+        json: bool,
+    },
+    Unmount {
+        drive: String,
+        #[arg(long)]
+        uuid: Option<String>,
+    },
+    Inspect {
+        path: PathBuf,
+    },
+    Check {
+        path: PathBuf,
+        #[arg(long)]
+        full: bool,
+    },
+    /// Extract data into a new directory and print a JSON-lines manifest.
+    Export {
+        path: PathBuf,
+        destination: PathBuf,
+    },
+    Features,
+    /// Verify CPU and optional GPU decoders on a disposable sparse volume.
+    Benchmark {
+        #[arg(long)]
+        drive: String,
+        #[arg(long)]
+        qualify: bool,
+    },
+    Drives,
+}
+fn size(s: &str) -> Result<u64, String> {
+    for (unit, scale) in [
+        ("GiB", 1 << 30),
+        ("MiB", 1 << 20),
+        ("KiB", 1024),
+        ("B", 1),
+        ("", 1),
+    ] {
+        if let Some(num) = s.strip_suffix(unit) {
+            return num
+                .parse::<u64>()
+                .ok()
+                .and_then(|n| n.checked_mul(scale))
+                .filter(|n| *n > 0)
+                .ok_or("expected positive byte count or KiB, MiB, GiB".into());
+        }
+    }
+    Err("size".into())
+}
+fn offline(path: &Path) -> Result<z::Store> {
+    #[cfg(windows)]
+    let path = &zd_platform::recovery_path(path)?;
+    Ok(z::Store::open(path, None)?)
+}
+fn export(s: &z::Store, to: &Path) -> Result<()> {
+    let report = s.check(true)?;
+    #[cfg(windows)]
+    let to = &zd_platform::plain_path(to)?;
+    ensure!(!to.try_exists()?, "destination already exists");
+    let required = report
+        .logical
+        .saturating_add(report.nodes.saturating_mul(4096));
+    z::require_space(
+        std::path::absolute(to)?
+            .parent()
+            .context("destination parent")?,
+        required.saturating_add(16 << 20),
+    )?;
+    fs::create_dir(to)?;
+    let mut dirs = vec![(z::ROOT, to.to_path_buf())];
+    while let Some((p, dir)) = dirs.pop() {
+        let mut marker = String::new();
+        loop {
+            let page = z::list(&s.db, p, &marker, 128)?;
+            if page.is_empty() {
+                break;
+            }
+            for (name, id) in page {
+                marker = name.clone();
+                let dst = dir.join(&name);
+                #[cfg(windows)]
+                zd_platform::plain_path(&dst)?;
+                ensure!(dst.starts_with(to), "export path outside destination");
+                let n = z::node(&s.db, id)?;
+                let mut hash = blake3::Hasher::new();
+                if n.dir {
+                    fs::create_dir(&dst)?;
+                    dirs.push((id, dst.clone()))
+                } else {
+                    let mut f = fs::File::create_new(&dst)?;
+                    let mut b = vec![0; 1024 * 1024];
+                    let mut off = 0;
+                    while off < n.eof {
+                        z::require_space(to, 8 << 20)?;
+                        let count = z::read(&s.db, &s.volume, id, off, &mut b)?;
+                        ensure!(count > 0, "short read");
+                        hash.update(&b[..count]);
+                        f.write_all(&b[..count])?;
+                        off += count as u64;
+                    }
+                    f.sync_all()?;
+                }
+                println!(
+                    "{}",
+                    json!({"path":dst.strip_prefix(to)?,"dir":n.dir,"size":n.eof,"blake3":(!n.dir).then(||hash.finalize().to_hex().to_string()),"attrs":n.attrs,"times":n.times})
+                );
+            }
+        }
+    }
+    Ok(())
+}
+#[cfg(windows)]
+fn online(cmd: Cmd) -> Result<()> {
+    use zd_platform as os;
+    match cmd {
+        Cmd::Drives => println!("{}", json!(bench::drives())),
+        Cmd::Benchmark { drive, qualify } => bench::run(&drive, qualify)?,
+        Cmd::Create {
+            path,
+            quota,
+            chunk,
+            level,
+        } => {
+            let path = os::backing(&path, true)?;
+            let v = z::Store::format(&path, &os::owner()?, quota, chunk.try_into()?, level)?;
+            println!("{}", json!(v));
+        }
+        Cmd::Mount {
+            path,
+            drive,
+            raw,
+            gpu,
+            adaptive,
+            fixed_level,
+            scratch_root,
+            cargo_root,
+            dense_root,
+            maintenance,
+        } => {
+            let mut process = std::process::Command::new(
+                std::env::current_exe()?.with_file_name("zd-windows.exe"),
+            );
+            process.arg("mount").arg(path).arg(drive);
+            process.args(["--gpu", &gpu, "--maintenance", &maintenance.to_string()]);
+            if let Some(level) = fixed_level {
+                process.args(["--fixed-level", &level.to_string()]);
+            }
+            if raw {
+                process.arg("--raw");
+            }
+            if adaptive {
+                process.arg("--adaptive");
+            }
+            for (flag, roots) in [
+                ("--scratch-root", scratch_root),
+                ("--cargo-root", cargo_root),
+                ("--dense-root", dense_root),
+            ] {
+                for root in roots {
+                    process.args([flag, &root]);
+                }
+            }
+            let status = process
+                .status()
+                .context("cannot launch sibling zd-windows.exe")?;
+            ensure!(status.success(), "host failed ({status})")
+        }
+        Cmd::Stats {
+            drive,
+            json: as_json,
+        } => {
+            let reply = os::request(&drive, "stats")?;
+            let stats: serde_json::Value = serde_json::from_str(&reply)?;
+            if as_json {
+                println!("{reply}")
+            } else {
+                println!("{}", serde_json::to_string_pretty(&stats)?)
+            }
+        }
+        Cmd::Unmount { drive, uuid } => {
+            os::unmount(&drive, uuid.as_deref().unwrap_or(""))?;
+            println!("unmounted");
+        }
+        _ => unreachable!(),
+    }
+    Ok(())
+}
+fn main() -> Result<()> {
+    let cmd = Cli::parse().command;
+    match cmd {
+        Cmd::Features => println!(
+            "{}",
+            json!({
+             "gpu":{"directstorage":z::gpu::Backend::DirectStorage.built(),"compute":z::gpu::Backend::Compute.built(),"default":"off","qualified_live_bins":0},
+             "format":2, "container":"zdrive-sparse", "auto_reclaim":true, "name_rule":z::names::RULE,
+             "daily_qualified":false, "direct_execution":"failed on Windows build 26300 (error 1005)",
+             "unsupported":["hardlinks","reparse","streams","EA","ACL changes","USN","reservation","multi-user"]
+            })
+        ),
+        Cmd::Inspect { path } => println!("{}", json!(offline(&path)?.volume)),
+        Cmd::Check { path, full } => {
+            println!("{}", json!(offline(&path)?.check(full)?))
+        }
+        Cmd::Export { path, destination } => {
+            let s = offline(&path)?;
+            if let Err(err) = export(&s, &destination) {
+                println!("{}", json!({"aborted":true,"error":err.to_string()}));
+                return Err(err);
+            }
+        }
+        #[cfg(windows)]
+        c => online(c)?,
+        #[cfg(not(windows))]
+        _ => anyhow::bail!("Windows required for this operation"),
+    }
+    Ok(())
+}

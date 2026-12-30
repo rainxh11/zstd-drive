@@ -1,0 +1,70 @@
+# Build from source
+
+Use stable x86_64-pc-windows-msvc, VS 2022 C++ Build Tools, Windows SDK, LLVM with libclang and WinFsp 2026. Run from the repository root in PowerShell 7. The developer helper applies include paths to this process only.
+
+~~~powershell
+. .\scripts\dev.ps1
+cargo fmt --check
+cargo clippy --workspace --all-targets -- -D warnings
+cargo test --workspace --locked
+cargo build --workspace --locked
+cargo build --workspace --locked --release
+.\scripts\package.ps1
+~~~
+
+For the desktop, build the separate workspace from `desktop` using its pinned toolchain. Pass the release executable to the root script with `-Gui` to include the app, embedded assets and notices. Run `scripts/package-test.ps1 -Archive <zip>` after closing any active desktop instance.
+
+The portable codec, store, core and recovery tests are also selectable with `cargo test -p zd-codec -p zd-store -p zd-core -p zd-tests`. The Windows platform module owns Win32 calls. Only the mount executable imports WinFsp, using delay loading and the registered DLL. The [v2 binary layout](STORAGE.md) uses address-bound BLAKE3 checksums, an ordered in-memory index and copy-on-write updates. Reads are serialized with mutations, so reclaimed space cannot race an in-progress read. Six synchronous dispatcher threads bound concurrent work, with a separate 64 MiB cap on admitted I/O buffers. The writer queue admits up to seven requests in order, one per dispatcher plus the foreground control loop. The active callback owns the engine while it runs. Compression runs synchronously. The raw mount option changes future writes for baseline comparisons.
+
+## Package a Windows release
+
+Use the [GPU build steps](GPU.md) to compile the host, DirectStorage and compute helpers, and the desktop. Use a fresh output directory. In the same PowerShell session, keep CARGO_TARGET_DIR pointed at the desktop cache and run the commands below instead of the final package.ps1 step.
+
+~~~powershell
+.\scripts\release.ps1 -Bin $bin -Gui "$base\ui\release\ZstdDrive.exe" -Out "$base\release"
+.\scripts\package-test.ps1 -Archive "$base\release\v0.1.0\ZstdDrive-0.1.0-portable.zip"
+~~~
+
+Match the versions in Cargo.toml and desktop/zd-gui/Cargo.toml. Use the setup feature only to package or test the installer. The release script embeds the verified portable ZIP, tests extraction, checks the no-overwrite behavior and creates a temporary Shell shortcut. Run the setup executable with --verify to repeat this without touching your desktop. Keep the ZIP, installer and checksums together in the GitHub release. Use the portable ZIP digest in bucket/zstd-drive.json.
+
+## Reproduce the tests
+
+Run one mounted suite at a time. The test harness uses new UUIDs under the runs and evidence subdirectories of %LOCALAPPDATA%\ZDriveTests and retains artifacts. It never needs a daily volume. Free space and case selection matter. Do not run tests against valuable data.
+
+~~~powershell
+.\scripts\probe.ps1
+.\scripts\sparse.ps1
+.\scripts\smoke.ps1
+.\scripts\matrix.ps1
+.\scripts\lifecycle.ps1
+.\scripts\attributes.ps1
+.\scripts\watch.ps1
+.\scripts\unsupported.ps1
+.\scripts\paths.ps1
+.\scripts\editor.ps1
+.\scripts\mixed.ps1
+.\scripts\quota.ps1
+.\scripts\names.ps1
+.\scripts\git.ps1
+cargo run -p zd-tests --bin sequence
+.\target\debug\campaign.exe io
+.\target\debug\campaign.exe publish
+.\target\debug\campaign.exe kills
+.\target\debug\campaign.exe ranges
+.\scripts\scratch.ps1 -Bin .\target\release
+.\scripts\bench.ps1 -Bin .\target\release
+.\scripts\bench.ps1 -Bin .\target\release -Sweep -Count 64
+.\scripts\build-bench.ps1 -Bin .\target\release
+.\scripts\metadata.ps1 -Count 32
+.\scripts\group.ps1 -Bin .\target\release
+~~~
+
+The optional direct storage exercise, `capacity.exe text 8192`, streams 8 GiB in 16 MiB batches. Repeat separately with `random` and `archive`. Use `64` for a reduced run. Each run checks free space, creates a new private container, records external hashes, verifies every batch after reopening and measures reclamation after deleting only its own verified payload.
+
+Run `scripts/launch.ps1 -Bin .\target\release` separately to reproduce the known launch failure. It verifies the same executable hash on both filesystems and records the Windows errors for each path type. A failure returns a nonzero exit code after cleanup.
+
+The metadata trial requires the debug host and reports bytes written and successful syncs on the container handle. The separate group benchmark measures already available direct-engine requests. The mounted drive keeps one commit per write callback.
+
+The debug supervisor arms named faults only in newly created test hosts. It verifies a successful Win32 flush before each kill, waits for the exact child to pause and checks the stopped fixture in a fresh process. On a failure, retain the run ID, event log, container file. The release package omits this machinery. The scratch script runs only the hash-checked copy staged to NTFS. The benchmark builds the installed passthrough sample and uses a process-local test harness.
+
+WinFsp - Windows File System Proxy, Copyright (C) Bill Zissimopoulos. [Project and license](https://github.com/winfsp/winfsp).

@@ -1,0 +1,16 @@
+[package]
+name = "zd-store"
+edition.workspace = true
+version.workspace = true
+publish.workspace = true
+
+[dependencies]
+zd-codec={path="../zd-codec"}
+postcard={version="1",default-features=false,features=["alloc"]}
+blake3="1"
+thiserror="2"
+uuid={version="1",features=["v4","serde"]}
+serde.workspace=true
+fs2="0.4"
+[target.'cfg(windows)'.dependencies]
+zd-platform={path="../zd-platform"}
