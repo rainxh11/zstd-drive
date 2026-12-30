@@ -80,6 +80,22 @@ Under **Volumes**, choose a saved file to switch to it. The badge shows its veri
 
 **Space.** Compare **Available to write** with free space on the disk holding the `.zdrive` file. Windows shows the smaller of unused quota and the estimated space for uncompressed data after reserves. A large, empty volume can still show a red bar when the backing disk has much less space than the quota. Free space on that disk to increase the write budget. See [storage layout and reclamation](STORAGE.md).
 
+## Docker Desktop and WSL 2
+
+Keep the live Docker disk image on a fixed NTFS drive, outside your mounted ZstdDrive. Choose the location under **Docker Desktop → Settings → Resources → Advanced**. You can keep offline copies on ZstdDrive. A successful file copy alone does not verify that WSL can attach the disk.
+
+If a move to ZstdDrive left Docker Desktop stopped with `Wsl/0x800703ed` during `--import-in-place`, keep the source mounted. For the two-disk layout with `main\ext4.vhdx` and `disk\docker_data.vhdx`, use PowerShell 7.2 or later from the installation folder. Choose a new top-level directory on NTFS.
+
+~~~powershell
+docker desktop stop
+.\recovery\restore-docker-desktop.ps1 -Destination D:\DockerDesktop -WhatIf
+.\recovery\restore-docker-desktop.ps1 -Destination D:\DockerDesktop
+docker desktop start
+docker --context desktop-linux info
+~~~
+
+The [recovery script](scripts/restore-docker-desktop.ps1) refuses an existing Docker WSL registration or an unexpected layout. It verifies both copies with SHA-256, backs up the settings beside `settings-store.json` and switches the disk paths. Keep the originals until you have checked your images, containers and volumes. New Docker writes go to NTFS and do not update the copies on ZstdDrive.
+
 ## Compression threads
 
 Set **Settings → Compression threads** to **Auto** or choose 1–32 threads. Auto uses the logical processors available to each host, capped at 32. On a volume page, choose **Global** to follow Settings, **Auto** to detect the thread count independently, or a fixed number. Changes apply to new writes on mounted drives without converting the container.

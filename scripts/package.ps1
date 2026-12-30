@@ -15,6 +15,7 @@ $null=New-Item -ItemType Directory "$dst\recovery"
 $files=@("zdrive.exe","zd-windows.exe")
 foreach ($file in $files){[IO.File]::Copy("$Bin\$file","$dst\$file")}
 [IO.File]::Copy("$Bin\zdrive.exe","$dst\recovery\zdrive.exe")
+[IO.File]::Copy("$PSScriptRoot\restore-docker-desktop.ps1","$dst\recovery\restore-docker-desktop.ps1")
 if($Gpu){
     $null=New-Item -ItemType Directory "$dst\gpu"
     foreach($file in 'directstorage.exe','dstorage.dll','dstoragecore.dll','LICENSE.txt','NOTICES.txt'){
