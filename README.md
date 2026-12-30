@@ -28,7 +28,7 @@ Use **Windows 11 x64** and a fixed local **NTFS** drive. Install [WinFsp](https:
 
 ### Windows setup
 
-1. Open the [latest release](https://github.com/rainxh11/zstd-drive/releases/latest) and download the `-setup.exe` asset. Compare `Get-FileHash .\ZstdDrive-0.1.3-setup.exe` with `SHA256SUMS.txt`.
+1. Open the [latest release](https://github.com/rainxh11/zstd-drive/releases/latest) and download the `-setup.exe` asset. Compare `Get-FileHash .\ZstdDrive-0.1.4-setup.exe` with `SHA256SUMS.txt`.
 2. Choose a new or empty folder. By default, use `%LOCALAPPDATA%\Programs\ZstdDrive`. Choose whether to create a desktop shortcut and launch immediately.
 3. Click **Install**. Setup checks the embedded ZIP and each file before moving the complete package into place.
 

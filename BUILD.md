@@ -22,7 +22,7 @@ Use the [GPU build steps](GPU.md) to compile the host, DirectStorage and compute
 
 ~~~powershell
 .\scripts\release.ps1 -Bin $bin -Gui "$base\ui\release\ZstdDrive.exe" -Out "$base\release"
-.\scripts\package-test.ps1 -Archive "$base\release\v0.1.3\ZstdDrive-0.1.3-portable.zip"
+.\scripts\package-test.ps1 -Archive "$base\release\v0.1.4\ZstdDrive-0.1.4-portable.zip"
 ~~~
 
 Match the versions in Cargo.toml and desktop/zd-gui/Cargo.toml. Use the setup feature only to package or test the installer. The release script embeds the verified portable ZIP, tests extraction, checks the no-overwrite behavior and creates a temporary Shell shortcut. Run the setup executable with --verify to repeat this without touching your desktop. Keep the ZIP, installer and checksums together in the GitHub release. Use the portable ZIP digest in bucket/zstd-drive.json.
