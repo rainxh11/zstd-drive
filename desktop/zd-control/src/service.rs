@@ -975,7 +975,14 @@ impl Worker {
             }
             Closure::Failed => {
                 self.last_output = self.output(s.id.mount_id);
-                let reason = format!("zd-windows.exe exited unexpectedly (code {code}).");
+                let reason =
+                    format!("zd-windows.exe exited unexpectedly (code {code}, 0x{code:08X}).");
+                // An abrupt exit can leave both output streams empty. Record the
+                // observed status before retry replaces the mount ID and journal.
+                let path = self.dir.join(format!("host-{}.exit.log", s.id.mount_id));
+                if let Ok(mut file) = File::create_new(path) {
+                    let _ = writeln!(file, "{} {} {reason}", s.id.drive, s.id.uuid);
+                }
                 if !self.stopping {
                     if let Err(err) = fs::remove_file(&self.record) {
                         self.state.blocked = true;

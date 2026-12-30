@@ -32,6 +32,30 @@ fn main() {
     }
 }
 
+// The Windows GUI has no console. Keep the original hook for debuggers and
+// save panic locations without recording user input or the panic payload.
+#[cfg(windows)]
+fn install_panic_log(dir: std::path::PathBuf) {
+    use std::io::Write;
+    let previous = std::panic::take_hook();
+    std::panic::set_hook(Box::new(move |info| {
+        let pid = std::process::id();
+        let timestamp = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_nanos();
+        let path = dir.join(format!("desktop-{pid}-{timestamp}.panic.log"));
+        if let Ok(mut file) = std::fs::File::create_new(path) {
+            let _ = writeln!(file, "ZstdDrive {} pid={pid}", env!("CARGO_PKG_VERSION"));
+            if let Some(location) = info.location() {
+                let _ = writeln!(file, "Panic at {location}");
+            }
+            let _ = writeln!(file, "{}", std::backtrace::Backtrace::force_capture());
+        }
+        previous(info);
+    }));
+}
+
 #[cfg(windows)]
 mod desktop {
     use super::{
@@ -187,6 +211,10 @@ mod desktop {
         let exe = std::env::current_exe()?;
         let settings = Settings::load(isolated, exe.clone())?;
         let mut slots = Slot::start(&exe, &settings.value)?;
+        // Slot::start has verified this directory's private ACL.
+        if let Some(local) = std::env::var_os("LOCALAPPDATA") {
+            super::install_panic_log(PathBuf::from(local).join("50LAB ZDrive"));
+        }
         Slot::auto_start(&mut slots);
         gpui_platform::application()
             .with_assets(Art)
