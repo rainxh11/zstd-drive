@@ -20,7 +20,7 @@ Choose a capacity, assign a drive letter and copy files in Explorer. You can giv
 ![A mounted 100 GiB volume showing logical usage and host allocation](assets/screenshots/mounted.png)
 
 > [!WARNING]
-> **Experimental scratch storage.** Keep independent copies of important data. Run programs, toolchains and build scripts from NTFS. Direct execution from a mounted volume failed with Windows error 1005 in my tests. Read the [compatibility notes](RELEASE.md) before choosing a workload.
+> **Experimental scratch storage.** Keep independent copies of important data. The default session mount can return Windows error 1005 when launching programs. See [Windows compatibility](#windows-compatibility) and the [test results](RELEASE.md) before choosing a workload.
 
 ## Install
 
@@ -80,9 +80,31 @@ Under **Volumes**, choose a saved file to switch to it. The badge shows its veri
 
 **Space.** Compare **Available to write** with free space on the disk holding the `.zdrive` file. Windows shows the smaller of unused quota and the estimated space for uncompressed data after reserves. A large, empty volume can still show a red bar when the backing disk has much less space than the quota. Free space on that disk to increase the write budget. See [storage layout and reclamation](STORAGE.md).
 
+## Windows compatibility
+
+You can choose two independent options. Both start off.
+
+| Option | When to use it | What changes |
+| --- | --- | --- |
+| **Windows permissions and relative symlinks** in **New volume** | An application needs to change file permissions or use relative links | The new volume stores Windows security descriptors and relative link targets. Your account and SYSTEM initially have full access. Keep this build's recovery tools. Earlier builds reject the extended format. |
+| **Use Windows Mount Manager** on a closed volume | An application needs a DOS or volume GUID path, or encounters error 1005 | Run ZstdDrive as administrator and enable this option before the next manual mount. The drive letter becomes visible system-wide. File permissions still apply. Automatic mounts stay in your session. |
+
+You can use Mount Manager on existing volumes. To use persistent permissions, create a new volume, copy your files while applications are closed and verify them before retiring the original. No existing volume is converted automatically.
+
+To try both options in an elevated PowerShell window, choose a fresh folder and an unused letter.
+
+~~~powershell
+.\zdrive.exe create D:\Volumes\Compat\work.zdrive --quota 20GiB --windows-metadata
+.\zdrive.exe mount D:\Volumes\Compat\work.zdrive --drive X: --mount-manager
+~~~
+
+From another elevated terminal, check `.\zdrive.exe stats X: --json` and use `.\zdrive.exe unmount X:` when finished. A failed Mount Manager request reports an error. Creating symlinks requires the usual Windows privileges. Targets must point within the link's directory or its descendants. Absolute links, parent traversal, junctions and hard links are unsupported.
+
 ## Docker Desktop and WSL 2
 
 Keep the live Docker disk image on a fixed NTFS drive, outside your mounted ZstdDrive. Choose the location under **Docker Desktop → Settings → Resources → Advanced**. You can keep offline copies on ZstdDrive. A successful file copy alone does not verify that WSL can attach the disk.
+
+I verified Windows path resolution and the Windows VM access grant and revoke operations on a disposable drive with both compatibility options enabled. Live Docker and WSL disk attachment still need end-to-end testing.
 
 If a move to ZstdDrive left Docker Desktop stopped with `Wsl/0x800703ed` during `--import-in-place`, keep the source mounted. For the two-disk layout with `main\ext4.vhdx` and `disk\docker_data.vhdx`, use PowerShell 7.2 or later from the installation folder. Choose a new top-level directory on NTFS.
 
@@ -218,7 +240,7 @@ if ($LASTEXITCODE) { throw 'Check failed. Keep the original container.' }
 if ($LASTEXITCODE) { throw 'Keep the source, partial export and manifest.' }
 ~~~
 
-Allow space for the full logical size of sparse files. Export recovers names and data, with hashes and metadata in the JSON Lines manifest. Keep that manifest private. For legacy v1 volumes, use the matching original recovery tool and copy verified exports into a fresh v2 volume.
+Allow space for the full logical size of sparse files. Export recovers names and data, with hashes and metadata in the JSON Lines manifest. On Windows metadata volumes, security descriptors and relative symlinks are recorded only in the manifest. Export never follows or installs the links. Keep the manifest private. For legacy v1 volumes, use the matching original recovery tool and copy verified exports into a fresh v2 volume.
 
 ## Build and test
 

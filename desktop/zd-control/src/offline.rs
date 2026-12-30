@@ -10,6 +10,7 @@ use std::{
 
 #[derive(Clone, Debug)]
 pub struct Create {
+    pub windows_metadata: bool,
     pub path: PathBuf,
     pub quota: u64,
     pub chunk_kib: u16,
@@ -107,8 +108,12 @@ pub fn create(cli: &Path, v: Create) -> Result<Volume> {
     #[cfg(windows)]
     zd_platform::backing(&v.path, true)
         .context("Choose an absent file in a private or new local NTFS folder.")?;
-    let info: Metadata = run(native(cli)?
-        .arg("create")
+    let mut command = native(cli)?;
+    command.arg("create");
+    if v.windows_metadata {
+        command.arg("--windows-metadata");
+    }
+    let info: Metadata = run(command
         .arg(&v.path)
         .arg("--quota")
         .arg(v.quota.to_string())
@@ -118,7 +123,8 @@ pub fn create(cli: &Path, v: Create) -> Result<Volume> {
         .arg(v.level.to_string()))?;
     info.validate()?;
     ensure!(
-        info.quota == v.quota
+        info.windows_metadata == v.windows_metadata
+            && info.quota == v.quota
             && info.chunk == u64::from(v.chunk_kib) * 1024
             && info.level == v.level,
         "Created metadata differs from the requested settings. Inspect the result."
@@ -233,6 +239,20 @@ fn stream(mut input: impl BufRead, mut manifest: impl Write) -> Result<u64> {
             "Export aborted. {}",
             value["error"]
         );
+        if value["path"] == "." && value["dir"] == true && value["windows"]["security"].is_array() {
+            continue;
+        }
+        if value["manifest_only"] == true {
+            ensure!(
+                value["windows"]["symlink"].is_string()
+                    && value["path"].as_str().is_some_and(|path| !path.is_empty()
+                        && Path::new(path)
+                            .components()
+                            .all(|c| matches!(c, std::path::Component::Normal(_)))),
+                "Invalid link record"
+            );
+            continue;
+        }
         let entry: Entry = serde_json::from_value(value)?;
         let _ = (entry.size, entry.attrs, entry.times);
         ensure!(
@@ -307,6 +327,18 @@ mod tests {
         );
         assert!(decode::<Metadata>(true, br#"{"quota":42"#, b"").is_err());
         assert!(native(Path::new("zdrive.exe")).is_err());
+    }
+    #[test]
+    fn keep_windows_metadata_without_counting_links_as_exported_files() {
+        let input = concat!(
+            "{\"path\":\".\",\"dir\":true,\"windows\":{\"security\":[1,2,3]}}\n",
+            "{\"path\":\"alias\",\"manifest_only\":true,\"windows\":{\"symlink\":\"folder\"}}\n",
+            "{\"path\":\"folder\",\"dir\":true,\"size\":0,\"attrs\":16,\"times\":[0,0,0,0]}\n"
+        );
+        let mut out = Vec::new();
+        assert_eq!(stream(input.as_bytes(), &mut out).unwrap(), 1);
+        assert_eq!(out, input.as_bytes());
+        assert!(stream(input.replace("alias", "../alias").as_bytes(), &mut out).is_err());
     }
     #[test]
     fn retains_partial_output() {

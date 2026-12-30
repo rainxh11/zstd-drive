@@ -7,6 +7,7 @@ use zd_control::*;
 
 fn sample() -> (Session, Stats) {
     let id = Record {
+        mount_manager: false,
         schema: 1,
         path: PathBuf::from("private/test.zdrive"),
         uuid: Uuid::new_v4(),
@@ -16,6 +17,8 @@ fn sample() -> (Session, Stats) {
         process: Some((3, 5)),
     };
     let stats = Stats {
+        mount_manager: false,
+        windows_metadata: false,
         compression_threads: 0,
         read_bytes: 0,
         write_bytes: 0,
@@ -60,6 +63,7 @@ fn invalid_identity_never_authorizes_a_stop() {
         stats.clone(),
         stats.clone(),
         stats.clone(),
+        stats.clone(),
     ];
     errors[0].uuid = Uuid::new_v4();
     errors[1].mount_id = Uuid::new_v4();
@@ -67,6 +71,7 @@ fn invalid_identity_never_authorizes_a_stop() {
     errors[3].mapping_matches = false;
     errors[4].managed_protocol = 7;
     errors[5].pid = 4;
+    errors[6].mount_manager = true;
     for v in &errors {
         assert!(v.verify(&session.id, 3, (3, 5)).is_err())
     }

@@ -1,6 +1,6 @@
 # ZDrive sparse container v2
 
-This is the active storage specification. It supersedes the original v1 schema, journal and storage instructions. ZDrive runs as a foreground user process on the Windows host. It creates one binary file on local NTFS and exposes a private WinFsp session drive. It requires no virtual machine, disk attachment, disk initialization or extra partition.
+This is the active storage specification. It supersedes the original v1 schema, journal and storage instructions. ZDrive runs as a foreground user process on the Windows host. It creates one binary file on local NTFS and exposes a private WinFsp session drive by default. A manual mount can request a system-wide letter through Windows Mount Manager. It requires no virtual machine, disk attachment, disk initialization or extra partition.
 
 ## Capacity and allocation
 
@@ -48,6 +48,12 @@ Each page starts with the six ASCII bytes `ZDRIVE`, a zero byte and version byte
 5. On clean shutdown consolidate the index and publish the clean root. Reopen checks both page digests and consecutive generations, validates the current chain, reconstructs the allocator and rejects overlapping or out-of-bounds extents. An unclean writable mount also checks all live payloads before modifying the file.
 
 Index records represent node replacement, removal, range truncation or chunk replacement. Consolidation writes a snapshot in batches of up to 8192 edits and then any pending changes. Large cuts and periodic consolidation keep obsolete records from pinning free storage. A record is limited to 32 MiB and the active chain to 128 MiB and 4096 records. Consolidation reserves 32 MiB for new edits. The decoded index uses additional RAM. A high quota does not guarantee that a workload with many small objects will fit. Large-scale performance and memory remain subject to qualification.
+
+## Optional Windows metadata
+
+The header begins with `ZDRIVE`, a required feature byte and version byte 2. Feature byte 0 preserves the original v2 encoding. Byte 1 requires a Windows metadata record for every live node, including the root and any pending orphan. Only the immutable header uses this flag. Earlier readers reject the new header before replay. Root pages retain their original encoding.
+
+An appended edit variant stores the node ID, a self-relative security descriptor and an optional relative symlink target. Creation, mutation and final removal use the same durable root switch as file writes. Replay validates the record and namespace. Shrink and checkpoint include these records, with a limit of 384 edits per snapshot batch on extended volumes to bound the serialized size. The private NTFS backing file and control channel keep their separate owner-only permissions.
 
 ## Recovery rules
 

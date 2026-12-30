@@ -25,6 +25,17 @@ impl Store {
         }
         let mut seen = std::collections::HashSet::from([ROOT]);
         for n in db.nodes.values() {
+            if db.windows(n.id).is_some_and(|m| m.symlink.is_some())
+                && (n.id == ROOT
+                    || n.eof != 0
+                    || db
+                        .entries
+                        .range((n.id, Vec::new())..)
+                        .next()
+                        .is_some_and(|((p, _), _)| *p == n.id))
+            {
+                return Err(bad());
+            }
             if n.id.0 <= 0
                 || n.id.0 > db.last
                 || n.generation == 0

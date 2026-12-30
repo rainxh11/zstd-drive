@@ -66,7 +66,18 @@ pub fn sid_text() -> Result<String> {
 pub fn descriptor(inherit: bool) -> Result<Vec<u8>> {
     let sid = sid_text()?;
     let flags = if inherit { "OICI" } else { "" };
-    let sddl = wide(format!("O:{sid}G:{sid}D:P(A;{flags};FA;;;{sid})"));
+    from_sddl(format!("O:{sid}G:{sid}D:P(A;{flags};FA;;;{sid})"))
+}
+/// Only the virtual root grants SYSTEM access. The container and control
+/// channel retain their existing current-user-only descriptors.
+pub fn windows_root_descriptor() -> Result<Vec<u8>> {
+    let sid = sid_text()?;
+    from_sddl(format!(
+        "O:{sid}G:{sid}D:P(A;OICI;FA;;;{sid})(A;OICI;FA;;;SY)"
+    ))
+}
+fn from_sddl(sddl: String) -> Result<Vec<u8>> {
+    let sddl = wide(sddl);
     let mut sd = null_mut();
     let mut len = 0;
     // SAFETY: Copy the complete self-relative descriptor before freeing its allocation.
@@ -80,6 +91,28 @@ pub fn descriptor(inherit: bool) -> Result<Vec<u8>> {
         let bytes = std::slice::from_raw_parts(sd.cast(), len as usize).to_vec();
         LocalFree(sd);
         Ok(bytes)
+    }
+}
+pub fn valid_descriptor(bytes: &[u8]) -> bool {
+    use windows_sys::Wdk::System::SystemServices::RtlValidRelativeSecurityDescriptor;
+    if !(20..=65536).contains(&bytes.len()) || !bytes.as_ptr().cast::<u32>().is_aligned() {
+        return false;
+    }
+    let sd = bytes.as_ptr() as PSECURITY_DESCRIPTOR;
+    let mut present = 0;
+    let mut acl = null_mut();
+    let mut defaulted = 0;
+    // SAFETY: validate all offsets against the actual byte count before using
+    // the Win32 readers. Refuse absent and NULL DACLs on mounted objects.
+    unsafe {
+        RtlValidRelativeSecurityDescriptor(
+            sd,
+            bytes.len() as u32,
+            OWNER_SECURITY_INFORMATION | GROUP_SECURITY_INFORMATION | DACL_SECURITY_INFORMATION,
+        ) && GetSecurityDescriptorLength(sd) as usize == bytes.len()
+            && GetSecurityDescriptorDacl(sd, &mut present, &mut acl, &mut defaulted) != 0
+            && present != 0
+            && !acl.is_null()
     }
 }
 pub fn drive(s: &str) -> Result<String> {
@@ -225,6 +258,10 @@ pub fn runtime_path() -> Result<PathBuf> {
 }
 pub fn runtime() -> Result<()> {
     load(&runtime_path()?)
+}
+pub fn is_elevated() -> bool {
+    // SAFETY: checks the current token and takes no arguments.
+    unsafe { windows_sys::Win32::UI::Shell::IsUserAnAdmin() != 0 }
 }
 
 #[test]

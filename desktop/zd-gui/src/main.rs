@@ -96,6 +96,8 @@ mod desktop {
         CopyError,
         Cancel,
         Create,
+        WindowsMetadata,
+        MountManager,
         Browse,
         Manifest,
         Copy,
@@ -149,6 +151,8 @@ mod desktop {
         pub interval: crate::schedule::Picker,
         pub maintenance: crate::maintenance::Maintenance,
         pub level: u8,
+        pub windows_metadata: bool,
+        pub system_mount: Option<zd_control::VolumeRef>,
         pub chunk: u16,
         pub letter: String,
         pub focus: FocusHandle,
@@ -303,6 +307,8 @@ mod desktop {
                 interval: crate::schedule::Picker::new(w, cx),
                 maintenance: Default::default(),
                 level: 3,
+                windows_metadata: false,
+                system_mount: None,
                 chunk: 64,
                 letter,
                 focus,
@@ -883,6 +889,7 @@ mod desktop {
             }
             self.open_volume(
                 Request::Create(offline::Create {
+                    windows_metadata: self.windows_metadata,
                     path,
                     quota: self.unit.bytes(self.quota_value(cx)),
                     chunk_kib: self.chunk,
@@ -928,7 +935,19 @@ mod desktop {
                 Run(Action::Recovery) => self.goto(Page::Recovery, w, cx),
                 Run(Action::Settings) => self.goto(Page::Settings, w, cx),
                 Run(Action::ChooseDrive) => self.goto(Page::Volumes, w, cx),
-                Run(Action::Mount) => self.send_request(Request::Mount(self.letter.clone())),
+                Run(Action::Mount) => {
+                    let system = self.system_mount.take().is_some_and(|id| {
+                        self.state
+                            .selected
+                            .as_ref()
+                            .is_some_and(|v| v.info.uuid == id.uuid && v.path == id.path)
+                    });
+                    self.send_request(if system {
+                        Request::MountSystem(self.letter.clone())
+                    } else {
+                        Request::Mount(self.letter.clone())
+                    })
+                }
                 Run(Action::Check) => self.send_request(Request::Check),
                 Run(Action::Inspect) => {
                     if let Some(v) = &self.state.selected {
@@ -1009,6 +1028,27 @@ mod desktop {
                     }
                 }
                 Create => self.submit(w, cx),
+                WindowsMetadata => self.windows_metadata = !self.windows_metadata,
+                MountManager => {
+                    if let Some(v) = &self.state.selected {
+                        self.system_mount = if self
+                            .system_mount
+                            .as_ref()
+                            .is_some_and(|id| id.uuid == v.info.uuid && id.path == v.path)
+                        {
+                            None
+                        } else if zd_platform::is_elevated() {
+                            Some(zd_control::VolumeRef {
+                                uuid: v.info.uuid,
+                                path: v.path.clone(),
+                            })
+                        } else {
+                            self.validation =
+                                Some("Run ZstdDrive as administrator to use Mount Manager.".into());
+                            None
+                        };
+                    }
+                }
                 Browse => self.picker(false, false, w, cx),
                 Manifest => {
                     if let Some(path) = &self.state.manifest {

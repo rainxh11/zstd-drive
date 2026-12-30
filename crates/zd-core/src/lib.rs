@@ -34,7 +34,7 @@ fn parent<'a>(c: &Index, path: &'a str) -> Result<(NodeId, &'a str)> {
             return Ok((p, name));
         }
         p = child(c, p, name).map_err(|e| if matches!(e, Missing) { Path } else { e })?;
-        if !node(c, p)?.dir {
+        if !node(c, p)?.dir || c.windows(p).is_some_and(|m| m.symlink.is_some()) {
             return Err(Path);
         }
     }
@@ -213,7 +213,19 @@ impl Engine {
         Ok(value)
     }
     pub fn create(&mut self, path: &str, dir: bool, attrs: u32) -> Result<NodeId> {
+        self.create_with_metadata(path, dir, attrs, None)
+    }
+    pub fn create_with_metadata(
+        &mut self,
+        path: &str,
+        dir: bool,
+        attrs: u32,
+        metadata: Option<WindowsMetadata>,
+    ) -> Result<NodeId> {
         self.change(|c, b, _, _, t| {
+            if c.has_windows_metadata() != metadata.is_some() {
+                return Err(Invalid);
+            }
             let (p, n) = parent(c, path)?;
             match child(c, p, n) {
                 Ok(_) => return Err(Exists),
@@ -233,8 +245,27 @@ impl Engine {
                 orphan: false,
                 link: Some((p, n.to_owned())),
             });
+            if let Some(metadata) = metadata {
+                b.windows(id, metadata)?;
+            }
             touch(c, b, p, t)?;
             Ok(id)
+        })
+    }
+    pub fn update_windows(&mut self, id: NodeId, metadata: WindowsMetadata) -> Result<()> {
+        self.change(|c, b, _, _, t| {
+            let mut n = node(c, id)?;
+            let old = c.windows(id).ok_or(Invalid)?;
+            if old.symlink != metadata.symlink
+                && (id == ROOT || n.eof != 0 || (n.dir && !list(c, id, "", 1)?.is_empty()))
+            {
+                return Err(Denied);
+            }
+            b.windows(id, metadata)?;
+            n.times[3] = t as u64;
+            n.generation = n.generation.checked_add(1).ok_or(Full)?;
+            b.set(n);
+            Ok(())
         })
     }
     pub fn basic(&mut self, id: NodeId, attrs: Option<u32>, times: [u64; 4]) -> Result<()> {

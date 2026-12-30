@@ -1,4 +1,4 @@
-param([ValidateSet("off","shadow","auto")]$Gpu="off",[switch]$Adaptive,[switch]$Raw,[switch]$ProfileWrites,$Chunk='64KiB',[int]$Level=3,$Quota='2GiB',$Bin="$PSScriptRoot\..\target\debug",$Root="$env:LOCALAPPDATA\ZDriveTests",$Drive="Z:")
+param([ValidateSet("off","shadow","auto")]$Gpu="off",[switch]$Adaptive,[switch]$Raw,[switch]$ProfileWrites,$Chunk='64KiB',[int]$Level=3,$Quota='2GiB',$Bin="$PSScriptRoot\..\target\debug",$Root="$env:LOCALAPPDATA\ZDriveTests",$Drive="Z:",[switch]$WindowsMetadata,[switch]$MountManager)
 $ErrorActionPreference = 'Stop'
 . "$PSScriptRoot\host-path.ps1"
 $script:child=$null
@@ -26,6 +26,7 @@ function Start-Fixture {
     if($Gpu -ne 'off'){$psi.ArgumentList.Add("--gpu");$psi.ArgumentList.Add($Gpu)}
     if($Adaptive){$psi.ArgumentList.Add("--adaptive")}
     if($Raw){$psi.ArgumentList.Add("--raw")}
+    if($MountManager){$psi.ArgumentList.Add("--mount-manager")}
     if ($ProfileWrites){
         $psi.Environment['ZDRIVE_TEST_RUN']=$run
         $psi.Environment['ZDRIVE_TEST_UUID']=$volume.uuid
@@ -67,5 +68,6 @@ if ([IO.Directory]::Exists([IO.Path]::GetDirectoryName($path))) {throw "fixture 
 New-Item -ItemType Directory "$Root\runs" -Force | Out-Null
 New-Item -ItemType Directory $evidence | Out-Null
 "evidence $evidence"
-$volume=Invoke-DriveCli create $path --quota $Quota --chunk $Chunk --level $Level | ConvertFrom-Json
+$creationFlags = @(if ($WindowsMetadata) { '--windows-metadata' })
+$volume=Invoke-DriveCli create $path --quota $Quota --chunk $Chunk --level $Level @creationFlags | ConvertFrom-Json
 $volume | ConvertTo-Json | Set-Content "$evidence\volume.json"

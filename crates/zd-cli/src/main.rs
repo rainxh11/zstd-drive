@@ -15,7 +15,7 @@ mod bench;
     name = "zdrive",
     version,
     about = "50LAB ZDrive • experimental single-owner compressed scratch storage",
-    after_help = "Direct execution on session drives is unqualified. No streams, links, reparse points, EAs, custom ACLs or physical reservations. Keep independent originals. WinFsp - Windows File System Proxy, Copyright (C) Bill Zissimopoulos https://github.com/winfsp/winfsp"
+    after_help = "Session drives have limited native path support. New volumes can opt into Windows metadata. No hard links, streams, EAs or physical reservations. Keep independent originals. WinFsp - Windows File System Proxy, Copyright (C) Bill Zissimopoulos https://github.com/winfsp/winfsp"
 )]
 struct Cli {
     #[command(subcommand)]
@@ -26,6 +26,9 @@ enum Cmd {
     /// Format a new file. Its parent must be private or absent.
     Create {
         path: PathBuf,
+        /// Enable persistent ACLs and relative symlinks. Requires a compatible reader.
+        #[arg(long)]
+        windows_metadata: bool,
         #[arg(long,default_value="2GiB",value_parser=size)]
         quota: u64,
         #[arg(long,default_value="64KiB",value_parser=size)]
@@ -36,6 +39,9 @@ enum Cmd {
     /// Run in foreground until unmounted or Ctrl+C.
     Mount {
         path: PathBuf,
+        /// Use Windows Mount Manager for a system-wide letter. Requires elevation.
+        #[arg(long)]
+        mount_manager: bool,
         #[arg(long)]
         drive: String,
         #[arg(long)]
@@ -148,6 +154,9 @@ fn export(s: &z::Store, to: &Path) -> Result<()> {
         required.saturating_add(16 << 20),
     )?;
     fs::create_dir(to)?;
+    if let Some(root) = s.db.windows(z::ROOT) {
+        println!("{}", json!({"path":".","dir":true,"windows":root}));
+    }
     let mut dirs = vec![(z::ROOT, to.to_path_buf())];
     while let Some((p, dir)) = dirs.pop() {
         let mut marker = String::new();
@@ -163,6 +172,16 @@ fn export(s: &z::Store, to: &Path) -> Result<()> {
                 zd_platform::plain_path(&dst)?;
                 ensure!(dst.starts_with(to), "export path outside destination");
                 let n = z::node(&s.db, id)?;
+                let windows = s.db.windows(id);
+                if windows.is_some_and(|m| m.symlink.is_some()) {
+                    // Preserve the link in the manifest without following it or
+                    // installing a potentially dangling link in the export.
+                    println!(
+                        "{}",
+                        json!({"path":dst.strip_prefix(to)?,"dir":n.dir,"attrs":n.attrs,"times":n.times,"windows":windows,"manifest_only":true})
+                    );
+                    continue;
+                }
                 let mut hash = blake3::Hasher::new();
                 if n.dir {
                     fs::create_dir(&dst)?;
@@ -183,7 +202,7 @@ fn export(s: &z::Store, to: &Path) -> Result<()> {
                 }
                 println!(
                     "{}",
-                    json!({"path":dst.strip_prefix(to)?,"dir":n.dir,"size":n.eof,"blake3":(!n.dir).then(||hash.finalize().to_hex().to_string()),"attrs":n.attrs,"times":n.times})
+                    json!({"path":dst.strip_prefix(to)?,"dir":n.dir,"size":n.eof,"blake3":(!n.dir).then(||hash.finalize().to_hex().to_string()),"attrs":n.attrs,"times":n.times,"windows":windows})
                 );
             }
         }
@@ -226,16 +245,30 @@ fn online(cmd: Cmd) -> Result<()> {
         Cmd::Benchmark { drive, qualify } => bench::run(&drive, qualify)?,
         Cmd::Create {
             path,
+            windows_metadata,
             quota,
             chunk,
             level,
         } => {
             let path = os::backing(&path, true)?;
-            let v = z::Store::format(&path, &os::owner()?, quota, chunk.try_into()?, level)?;
-            println!("{}", json!(v));
+            let root = windows_metadata
+                .then(os::windows_root_descriptor)
+                .transpose()?;
+            let v = z::Store::format_with_security(
+                &path,
+                &os::owner()?,
+                quota,
+                chunk.try_into()?,
+                level,
+                root,
+            )?;
+            let mut info = json!(v);
+            info["windows_metadata"] = windows_metadata.into();
+            println!("{info}");
         }
         Cmd::Mount {
             path,
+            mount_manager,
             drive,
             raw,
             gpu,
@@ -252,6 +285,9 @@ fn online(cmd: Cmd) -> Result<()> {
                 std::env::current_exe()?.with_file_name("zd-windows.exe"),
             );
             process.arg("mount").arg(path).arg(drive);
+            if mount_manager {
+                process.arg("--mount-manager");
+            }
             process.args(["--threads", &threads.to_string()]);
             process.args(["--gpu", &gpu, "--maintenance", &maintenance.to_string()]);
             if let Some(level) = fixed_level {
@@ -305,11 +341,17 @@ fn main() -> Result<()> {
             json!({
              "gpu":{"directstorage":z::gpu::Backend::DirectStorage.built(),"compute":z::gpu::Backend::Compute.built(),"default":"off","qualified_live_bins":0},
              "format":2, "container":"zdrive-sparse", "auto_reclaim":true, "offline_shrink":true, "name_rule":z::names::RULE,
-             "daily_qualified":false, "direct_execution":"failed on Windows build 26300 (error 1005)",
-             "unsupported":["hardlinks","reparse","streams","EA","ACL changes","USN","reservation","multi-user"]
+             "daily_qualified":false, "direct_execution":"tested with Mount Manager, session drives can return error 1005",
+             "windows_metadata":cfg!(windows), "mount_manager":cfg!(windows),
+             "unsupported":["hardlinks","open_by_id","sparse_fsctls","junctions","streams","EA","USN","reservation","multi-user"]
             })
         ),
-        Cmd::Inspect { path } => println!("{}", json!(offline(&path)?.volume)),
+        Cmd::Inspect { path } => {
+            let store = offline(&path)?;
+            let mut info = json!(store.volume);
+            info["windows_metadata"] = store.db.has_windows_metadata().into();
+            println!("{info}");
+        }
         Cmd::Check { path, full } => {
             println!("{}", json!(offline(&path)?.check(full)?))
         }

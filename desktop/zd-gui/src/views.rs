@@ -448,6 +448,9 @@ impl Desktop {
                 .child(t.help("1–1,024 per unit · 1 GB = 1,024 MB. Capacity reserves no disk space.")))
             .child(row().flex_wrap().justify_between().child("Chunk size").child(self.selector(Select::Chunk,cx)))
             .child(row().flex_wrap().justify_between().child("Compression level").child(self.selector(Select::Level,cx)))
+            .child(col().gap(px(4.))
+                .child(self.toggle("Windows permissions and relative symlinks", self.windows_metadata, Do::WindowsMetadata,cx))
+                .child(t.help("Experimental. Grants your account and SYSTEM access. Older versions cannot open this volume.")))
             .child(self.actions().child(self.button("Create volume",Do::Create,true,cx)))
             .child(self.warning())
     }
@@ -519,6 +522,14 @@ impl Desktop {
                 t.panel()
                     .child(self.kv("Logical quota", bytes(info.quota)))
                     .child(self.kv("Chunk size", bytes(info.chunk)))
+                    .child(self.kv(
+                        "Windows metadata",
+                        if info.windows_metadata {
+                            "ACLs and relative links"
+                        } else {
+                            "Off"
+                        },
+                    ))
                     .child(self.kv("Compression", format!("Zstd · Level {}", info.level)))
                     .child(self.kv(
                         "Last close",
@@ -539,6 +550,9 @@ impl Desktop {
         if let Some(why) = self.state.reason(A::Mount) {
             d = d.child(t.help(why))
         }
+        d = d.child(col().gap(px(4.))
+            .child(self.toggle("Use Windows Mount Manager", self.system_mount.as_ref().is_some_and(|id| id.uuid == info.uuid && id.path == v.path), Do::MountManager,cx))
+            .child(t.help("Requires administrator rights. Makes this drive letter system-wide for the next manual mount. Auto-mount stays private.")));
         d.child(
             self.actions()
                 .child(self.selector(Select::Letter, cx))
@@ -585,7 +599,7 @@ impl Desktop {
                         .child(self.kv("Orphans", r.orphans.to_string())),
                 )
             }
-            d=d.child(t.help("Select a parent outside the source directory and all mounts. Export creates a new folder. Sparse files can expand. Original permissions and timestamps are not restored."))
+            d=d.child(t.help("Select a parent outside the source directory and all mounts. Sparse files can expand. Permissions, timestamps and symbolic links are recorded in the manifest only."))
                 .child(self.actions().child(self.button("Export to new folder…",A::Export,false,cx)));
             if let Some(path) = &self.state.manifest {
                 d = d
@@ -603,7 +617,19 @@ impl Desktop {
     }
     fn meter(&self, v: &zd_control::Stats) -> Div {
         let t = self.t;
-        let mut d = t.panel();
+        let mut d = t
+            .panel()
+            .child(self.kv(
+                "Drive letter",
+                if v.mount_manager {
+                    "System-wide"
+                } else {
+                    "Current session"
+                },
+            ))
+            .when(v.windows_metadata, |d| {
+                d.child(self.kv("Windows metadata", "ACLs and relative links"))
+            });
         if let Some((pct, fraction)) = meter(v.logical, v.quota) {
             let label = format!("{} / {}  ·  {pct}", bytes(v.logical), bytes(v.quota));
             d = d

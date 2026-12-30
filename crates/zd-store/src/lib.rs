@@ -41,9 +41,7 @@ pub enum StoreError {
     Denied,
     #[error("invalid name or range")]
     Invalid,
-    #[error(
-        "unsupported format or case mapping (requires ZDrive v2, use the original recovery executable for v1 volumes)"
-    )]
+    #[error("unsupported format or case mapping (requires a compatible ZDrive v2 reader)")]
     Version,
     #[error("corrupt volume: {0}")]
     Corrupt(String),
@@ -146,12 +144,41 @@ struct Block {
     digest: [u8; 32],
     codec: i64,
 }
+/// Stored separately to keep the original v2 node records byte-compatible.
+#[derive(Clone, Serialize, Deserialize, Debug, PartialEq, Eq)]
+pub struct WindowsMetadata {
+    pub security: Vec<u8>,
+    pub symlink: Option<String>,
+}
+impl WindowsMetadata {
+    pub fn validate(&self) -> Result<()> {
+        if !(20..=65536).contains(&self.security.len()) {
+            return Err(Invalid);
+        }
+        #[cfg(windows)]
+        if !zd_platform::valid_descriptor(&self.security) {
+            return Err(Invalid);
+        }
+        if let Some(target) = &self.symlink {
+            // Only downward, volume-local links. Moving a directory containing
+            // a link must never change it to a path outside the mount.
+            if target.encode_utf16().count() > 4000 {
+                return Err(Invalid);
+            }
+            for component in target.split('\\') {
+                names::validate(component)?;
+            }
+        }
+        Ok(())
+    }
+}
 #[derive(Serialize, Deserialize)]
 enum Edit {
     Set(Node),
     Remove(NodeId),
     Cut(NodeId, u64),
     Put(NodeId, u64, Option<Block>),
+    Windows(NodeId, WindowsMetadata),
 }
 #[derive(Default)]
 pub struct Batch {
@@ -159,6 +186,11 @@ pub struct Batch {
     writes: Vec<(NodeId, u64, Option<zd_codec::Chunk>)>,
 }
 impl Batch {
+    pub fn windows(&mut self, id: NodeId, metadata: WindowsMetadata) -> Result<()> {
+        metadata.validate()?;
+        self.edits.push(Edit::Windows(id, metadata));
+        Ok(())
+    }
     pub fn set(&mut self, n: Node) {
         self.edits.push(Edit::Set(n))
     }
@@ -198,16 +230,24 @@ pub struct Index {
     file: std::sync::Mutex<File>,
     pub nodes: BTreeMap<NodeId, Node>,
     pub entries: BTreeMap<(NodeId, Vec<u8>), NodeId>,
+    windows: BTreeMap<NodeId, WindowsMetadata>,
     chunks: BTreeMap<(NodeId, u64), Block>,
     pub last: i64,
 }
 impl Index {
+    pub fn windows(&self, id: NodeId) -> Option<&WindowsMetadata> {
+        self.windows.get(&id)
+    }
+    pub fn has_windows_metadata(&self) -> bool {
+        self.windows.contains_key(&ROOT)
+    }
     fn new(file: File) -> Self {
         Self {
             file: std::sync::Mutex::new(file),
             cache: Default::default(),
             nodes: BTreeMap::new(),
             entries: BTreeMap::new(),
+            windows: BTreeMap::new(),
             chunks: BTreeMap::new(),
             last: 0,
         }
@@ -286,9 +326,19 @@ impl Index {
                 self.nodes.insert(n.id, n);
             }
             Edit::Remove(id) => {
+                self.windows.remove(&id);
                 if !self.nodes.remove(&id).is_some_and(|n| n.orphan) {
                     return Err(Corrupt("invalid deletion".into()));
                 }
+            }
+            Edit::Windows(id, metadata) => {
+                if !self.nodes.contains_key(&id) {
+                    return Err(Corrupt("missing Windows metadata node".into()));
+                }
+                metadata
+                    .validate()
+                    .map_err(|_| Corrupt("invalid Windows metadata".into()))?;
+                self.windows.insert(id, metadata);
             }
             Edit::Cut(id, first) => {
                 while let Some((&key, _)) = self.chunks.range((id, first)..=(id, u64::MAX)).next() {
@@ -360,6 +410,23 @@ impl Store {
         chunk: usize,
         level: i32,
     ) -> Result<Volume> {
+        Self::format_with_security(path, owner, quota, chunk, level, None)
+    }
+    pub fn format_with_security(
+        path: &Path,
+        owner: &[u8],
+        quota: u64,
+        chunk: usize,
+        level: i32,
+        root: Option<Vec<u8>>,
+    ) -> Result<Volume> {
+        let metadata = root.map(|security| WindowsMetadata {
+            security,
+            symlink: None,
+        });
+        if let Some(m) = &metadata {
+            m.validate()?;
+        }
         let volume = Volume {
             uuid: Uuid::new_v4(),
             chunk,
@@ -380,7 +447,7 @@ impl Store {
         zd_platform::make_sparse(&file)?;
         let mut db = Index::new(file);
         let mut disk = Disk::new(true);
-        disk.initialize(&mut db, &volume)?;
+        disk.initialize(&mut db, &volume, metadata)?;
         Ok(volume)
     }
     pub fn open(path: &Path, writer: Option<&[u8]>) -> Result<Self> {

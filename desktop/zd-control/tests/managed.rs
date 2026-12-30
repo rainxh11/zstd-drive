@@ -49,17 +49,19 @@ fn managed() {
     };
     let c = start();
     let s = wait(&c, |_| true);
-    let create_req = |path| {
+    let create_req = |path, windows_metadata| {
         Request::Create(Create {
+            windows_metadata,
             path,
             quota: 2 << 30,
             chunk_kib: 64,
             level: 3,
         })
     };
-    c.send(s.generation, create_req(path.clone()));
+    c.send(s.generation, create_req(path.clone(), true));
     let s = wait(&c, |s| s.selected.is_some());
     let first = s.selected.as_ref().unwrap().info.uuid;
+    assert!(s.selected.as_ref().unwrap().info.windows_metadata);
     let mounted =
         |s: &Snapshot| s.session.as_ref().is_some_and(Session::verified) && s.operation.is_none();
     c.send(s.generation, Request::Mount(drive.clone()));
@@ -93,6 +95,8 @@ fn managed() {
             .is_some_and(|v| v.gpu.requested == "off" && v.compression_threads == 6)
     });
     let session = s.session.unwrap();
+    assert!(session.stats.as_ref().unwrap().windows_metadata);
+    assert!(!session.id.mount_manager);
     assert_eq!(session.id.uuid, first);
     let id = session.id.mount_id;
     let mapping = os::SessionDrive::capture(&drive).unwrap();
@@ -121,7 +125,7 @@ fn managed() {
     let s = wait(&c, mounted);
     assert_eq!(s.session.as_ref().unwrap().id.mount_id, id);
     let second = dir.join("second.zdrive");
-    c.send(s.generation, create_req(second.clone()));
+    c.send(s.generation, create_req(second.clone(), false));
     let s = wait(&c, |s| s.selected.is_some() && mounted(s));
     assert_eq!(s.session.as_ref().unwrap().id.uuid, first);
     c.send(s.generation, Request::Stop(false));

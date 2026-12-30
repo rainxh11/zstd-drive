@@ -99,6 +99,9 @@ fn apply_write(
         constrained,
     } = request;
     let n = node(c, id)?;
+    if c.windows(id).is_some_and(|m| m.symlink.is_some()) {
+        return Err(Denied);
+    }
     if n.dir {
         return Err(IsDir);
     }
@@ -225,6 +228,9 @@ impl Engine {
         Ok(counts)
     }
     pub fn truncate(&mut self, id: NodeId, new: u64, attrs: Option<u32>) -> Result<()> {
+        if self.db().windows(id).is_some_and(|m| m.symlink.is_some()) {
+            return Err(Denied);
+        }
         let mut n = node(self.db(), id)?;
         if n.dir {
             return Err(IsDir);

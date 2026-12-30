@@ -6,6 +6,9 @@ Extract the complete portable ZIP to NTFS and start `ZstdDrive.exe`. Keep `zdriv
 
 ## Use the desktop
 
+- To persist permissions, enable **Windows permissions and relative symlinks** during creation. Your account and SYSTEM inherit access. Keep the matching recovery tools. Older builds cannot read this optional format. Export stores ACLs and symlinks in the manifest only.
+- For Windows applications that resolve DOS or GUID paths, run the app as administrator and enable **Use Windows Mount Manager** on the closed volume. It applies to one manual mount and makes the letter visible system-wide. Auto-mount remains session-local. Keep live WSL disks on native NTFS pending full compatibility testing.
+
 - Use **Open container** for a closed file. **New volume** defaults to a logical quota of 2 GiB, 64 KiB chunks and Zstd level 3. Select a local fixed NTFS folder in Browse. The suggested path uses a new private child directory. Use the slider, edit the number or click the chevrons to select 1 through 1,024. Pick MB, GB or TB. Each unit is 1,024 times the preceding unit. A larger logical quota reserves no host space.
 - Select a saved volume under **Volumes** to switch between containers. Each entry shows its logical size and current status or verified drive letter. Opening a container saves its path and UUID. Auto-mount stays opt-in.
 - Open the drive letter dropdown, choose a free letter, then choose **Mount**. Drive letter, chunk size and compression level dropdowns support arrows, Enter and Escape. Right-click a text field for Cut, Copy, Paste, Select all or Clear. Wait for verified status before opening a drive. When the backing disk limits writes, check its free space under **Available to write**. Scroll or move to the right edge to reveal a draggable scrollbar.

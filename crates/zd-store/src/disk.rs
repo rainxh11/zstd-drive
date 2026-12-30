@@ -3,6 +3,8 @@
 use super::*;
 mod shrink;
 const MAGIC: &[u8; 8] = b"ZDRIVE\0\x02";
+// A required header feature. Older readers reject the volume before replay.
+const WINDOWS_MAGIC: &[u8; 8] = b"ZDRIVE\x01\x02";
 const PAGE: usize = 4096;
 const START: u64 = 65536;
 const MAX_META: usize = 32 << 20;
@@ -72,22 +74,25 @@ struct Record {
     edits: Vec<Edit>,
 }
 fn page(v: &impl Serialize) -> Result<[u8; PAGE]> {
+    page_with_magic(v, MAGIC)
+}
+fn page_with_magic(v: &impl Serialize, magic: &[u8; 8]) -> Result<[u8; PAGE]> {
     let data = encode(v)?;
     if data.len() > PAGE - 44 {
         return Err(Invalid);
     }
     let mut b = [0; PAGE];
-    b[..8].copy_from_slice(MAGIC);
+    b[..8].copy_from_slice(magic);
     b[8..12].copy_from_slice(&(data.len() as u32).to_le_bytes());
     b[12..12 + data.len()].copy_from_slice(&data);
     let hash = blake3::hash(&b[..PAGE - 32]);
     b[PAGE - 32..].copy_from_slice(hash.as_bytes());
     Ok(b)
 }
-fn read_page<T: serde::de::DeserializeOwned>(f: &mut File) -> Result<T> {
+fn read_page<T: serde::de::DeserializeOwned>(f: &mut File, magic: &[u8; 8]) -> Result<T> {
     let mut b = [0; PAGE];
     f.read_exact(&mut b)?;
-    if &b[..8] != MAGIC {
+    if &b[..8] != magic {
         return Err(Version);
     }
     let len = u32::from_le_bytes(b[8..12].try_into().map_err(|_| bad())?) as usize;
@@ -200,14 +205,22 @@ impl Disk {
             probe: Probe::default(),
         }
     }
-    pub fn initialize(&mut self, db: &mut Index, v: &Volume) -> Result<()> {
+    pub fn initialize(
+        &mut self,
+        db: &mut Index,
+        v: &Volume,
+        root: Option<WindowsMetadata>,
+    ) -> Result<()> {
         let header = Header {
             volume: v.clone(),
             owner: v.owner.clone(),
             rule: names::RULE.into(),
         };
         let f = db.file.get_mut().map_err(|_| bad())?;
-        f.write_all(&page(&header)?)?;
+        f.write_all(&page_with_magic(
+            &header,
+            if root.is_some() { WINDOWS_MAGIC } else { MAGIC },
+        )?)?;
         let n = Node {
             id: ROOT,
             dir: true,
@@ -218,10 +231,11 @@ impl Disk {
             orphan: false,
             link: None,
         };
-        let data = encode(&Record {
-            prev: None,
-            edits: vec![Edit::Set(n)],
-        })?;
+        let mut edits = vec![Edit::Set(n)];
+        if let Some(metadata) = root {
+            edits.push(Edit::Windows(ROOT, metadata));
+        }
+        let data = encode(&Record { prev: None, edits })?;
         let head = self.record(f, &data)?;
         f.sync_all()?;
         f.seek(SeekFrom::Start(PAGE as u64))?;
@@ -238,7 +252,11 @@ impl Disk {
     }
     pub fn open(db: &mut Index, owner: Option<&[u8]>) -> Result<(Self, Volume)> {
         let f = db.file.get_mut().map_err(|_| bad())?;
-        let h: Header = read_page(f)?;
+        let mut prefix = [0; 8];
+        f.read_exact(&mut prefix)?;
+        f.rewind()?;
+        let windows = &prefix == WINDOWS_MAGIC;
+        let h: Header = read_page(f, if windows { WINDOWS_MAGIC } else { MAGIC })?;
         let mut volume = h.volume;
         volume.owner = h.owner;
         if !volume.valid() || h.rule != names::RULE {
@@ -247,8 +265,8 @@ impl Disk {
         if owner.is_some_and(|s| s != volume.owner) {
             return Err(Denied);
         }
-        let a: Root = read_page(f)?;
-        let b: Root = read_page(f)?;
+        let a: Root = read_page(f, MAGIC)?;
+        let b: Root = read_page(f, MAGIC)?;
         if !a.generation.is_multiple_of(2)
             || b.generation.is_multiple_of(2)
             || a.generation.abs_diff(b.generation) != 1
@@ -293,6 +311,9 @@ impl Disk {
             for edit in rec.edits {
                 db.apply(edit, &mut dead)?
             }
+        }
+        if db.windows.len() != if windows { db.nodes.len() } else { 0 } {
+            return Err(bad());
         }
         let mut live = disk.metadata.clone();
         live.extend(db.chunks.values().map(|b| b.extent));
@@ -413,15 +434,31 @@ impl Disk {
             prev = None;
             // Snapshot in bounded records. Even a large virtual drive must
             // never need a second full in-memory copy of the namespace.
-            let mut snapshot = db.nodes.values().cloned().map(Edit::Set).chain(
-                db.chunks
-                    .iter()
-                    .filter(|&(&(id, i), _)| cuts.get(&id).is_none_or(|&first| i < first))
-                    .map(|(&(id, i), b)| Edit::Put(id, i, Some(b.clone()))),
-            );
+            let mut snapshot = db
+                .nodes
+                .values()
+                .cloned()
+                .map(Edit::Set)
+                .chain(
+                    db.windows
+                        .iter()
+                        .map(|(&id, data)| Edit::Windows(id, data.clone())),
+                )
+                .chain(
+                    db.chunks
+                        .iter()
+                        .filter(|&(&(id, i), _)| cuts.get(&id).is_none_or(|&first| i < first))
+                        .map(|(&(id, i), b)| Edit::Put(id, i, Some(b.clone()))),
+                );
             let mut total = 0;
             loop {
-                let edits = snapshot.by_ref().take(SNAPSHOT_EDITS).collect::<Vec<_>>();
+                // Bound records even when every descriptor is the maximum size.
+                let limit = if db.windows.is_empty() {
+                    SNAPSHOT_EDITS
+                } else {
+                    384
+                };
+                let edits = snapshot.by_ref().take(limit).collect::<Vec<_>>();
                 if edits.is_empty() {
                     break;
                 }

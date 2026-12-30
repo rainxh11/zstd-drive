@@ -30,6 +30,8 @@ impl Preferences {
 
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
 pub struct Metadata {
+    #[serde(default)]
+    pub windows_metadata: bool,
     pub uuid: Uuid,
     pub quota: u64,
     pub chunk: u64,
@@ -65,6 +67,8 @@ pub struct Report {
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Record {
+    #[serde(default)]
+    pub mount_manager: bool,
     pub schema: u8,
     pub path: PathBuf,
     pub uuid: Uuid,
@@ -94,6 +98,10 @@ impl Record {
 #[derive(Clone, Debug, Deserialize)]
 pub struct Stats {
     #[serde(default)]
+    pub mount_manager: bool,
+    #[serde(default)]
+    pub windows_metadata: bool,
+    #[serde(default)]
     pub compression_threads: usize,
     #[serde(default)]
     pub read_bytes: u64,
@@ -121,6 +129,7 @@ impl Stats {
     pub fn verify(&self, id: &Record, server: u32, original: (u32, u64)) -> Result<()> {
         ensure!(
             self.managed_protocol == 1
+                && self.mount_manager == id.mount_manager
                 && self.mount_id == id.mount_id
                 && self.drive == id.drive
                 && self.uuid == id.uuid,

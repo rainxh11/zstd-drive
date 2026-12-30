@@ -6,7 +6,8 @@ publish.workspace = true
 
 [target.'cfg(windows)'.dependencies]
 winfsp = "=0.13.3"
-windows-sys.workspace = true
+winfsp-sys = "=0.12.2"
+windows-sys = { workspace = true, features = ["Win32_System_SystemServices"] }
 anyhow.workspace = true
 ctrlc = "3"
 zd-platform = {path="../zd-platform"}

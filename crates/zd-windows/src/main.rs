@@ -1,6 +1,8 @@
 #[cfg(windows)]
 mod adapter;
 #[cfg(windows)]
+mod metadata;
+#[cfg(windows)]
 mod probe;
 #[cfg(windows)]
 struct Managed {
@@ -37,6 +39,7 @@ Mount an existing container in the foreground. Choose an unused letter
 such as Z, Z:, or Z:\. A letter alone starts a read-only WinFsp test.
 Press Enter to end the test.
 Add --threads N to a mount command for compression (0 = automatic, 1-32 = fixed).
+Use --mount-manager for a system-wide drive letter from an elevated process.
 
 Use zdrive.exe for create, stats, unmount and other volume commands.
 Open ZstdDrive.exe for the desktop app.",
@@ -115,6 +118,7 @@ fn main() -> anyhow::Result<()> {
         let mut options = zd_core::Options::default();
         let mut gpu = String::from("off");
         let mut raw = false;
+        let mut mount_manager = false;
         while let Some(flag) = args.next() {
             let mut value = || {
                 args.next()
@@ -131,6 +135,7 @@ fn main() -> anyhow::Result<()> {
                 }
                 Some("--gpu") => gpu = value()?,
                 Some("--raw") => raw = true,
+                Some("--mount-manager") => mount_manager = true,
                 Some("--adaptive") => options.adaptive = true,
                 Some("--maintenance") => options.maintenance = value()?.parse()?,
                 Some("--fixed-level") => options.fixed = Some(value()?.parse()?),
@@ -147,7 +152,7 @@ fn main() -> anyhow::Result<()> {
             "invalid decoder or policy"
         );
         zd_platform::runtime()?;
-        return adapter::run(path, drive, raw, managed, options, &gpu);
+        return adapter::run(path, drive, raw, managed, options, &gpu, mount_manager);
     }
     anyhow::ensure!(
         args.next().is_none() && zd_platform::drive(&command.to_string_lossy()).is_ok(),

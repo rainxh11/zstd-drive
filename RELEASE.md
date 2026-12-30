@@ -13,11 +13,12 @@ Local evaluation only. The portable kit contains the CLI, WinFsp host and a stan
 | Shutdown | Checks mapping identity and waits for Explorer read-only root watches to close. Refuses active application handles. |
 | Isolation | Current SID checks, restricted local pipe, session letter, direct anonymous-token denial. Separate interactive account pending |
 | Workflows | Vim save, Explorer Shell copy, synthetic Git clone/restore/status, extraction, parallel offline builds, incremental rebuilds and cleanup with staged NTFS execution |
-| Docker Desktop with WSL 2 | Use native NTFS for live disks. Windows DOS path resolution failed with error 1005 on the session drive and the VM access grant failed with access denied. See [Docker recovery](README.md#docker-desktop-and-wsl-2) for failed moves. |
+| Windows compatibility | On a disposable drive with Windows metadata and elevated Mount Manager, DOS and volume GUID paths resolved, a verified copy of where.exe ran, and file and directory symlinks resolved. A VM access grant survived shrink and remount and could be revoked. File IDs survived rename and remount. |
+| Docker Desktop with WSL 2 | Keep live disks on native NTFS pending a complete WSL import and attachment test. See [Docker recovery](README.md#docker-desktop-and-wsl-2) for failed moves. |
 | Recovery | 100 process kills plus 20 range, concurrent and replacement cases, 20 publication and reclamation cases, six I/O faults, full checks and verified extraction |
 | Go/no-go | No go for daily builds. The mounted target saved 58% of the NTFS allocation on a three-crate test. Median incremental time was 6.53 seconds versus 0.47 on NTFS. Mounted source Git status was 4.07× slower. |
 | Failed | Direct executable launch and DOS and GUID final path resolution on the private session drive return error 1005. Also reproduced on the SDK MEMFS sample |
-| Excluded | Custom ACLs, hard links, named streams, junctions and symbolic links, EAs, USN, physical reservation guarantees, multi-user sharing and automatic format migration |
+| Excluded | Hard links, open by file ID, sparse-file FSCTLs, named streams, junctions, absolute or upward symlinks, audit ACL changes, EAs, USN, physical reservation guarantees, multi-user sharing and automatic format migration |
 | Unqualified | Daily scratch use, other OS/runtime combinations, boot or page files, live databases, VHDX, WSL, network and sync paths, power-loss durability and sole copies |
 
 ## Windows startup and package management

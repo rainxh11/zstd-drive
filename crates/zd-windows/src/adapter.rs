@@ -1,3 +1,4 @@
+use crate::metadata;
 use crate::probe::{copy_sd, params};
 use std::{
     collections::HashMap,
@@ -11,6 +12,7 @@ use std::{
     time::Instant,
 };
 use windows_sys::Win32::Foundation::*;
+use windows_sys::Win32::System::SystemServices::IO_REPARSE_TAG_SYMLINK;
 use winfsp::{filesystem::*, host::*, *};
 use zd_core::{self as z, Engine, NodeId};
 use zd_platform as os;
@@ -125,6 +127,12 @@ impl State {
             .max(*self.alloc.get(&id).unwrap_or(&0))
             .next_multiple_of(4096);
         f.file_attributes = if n.attrs == 0 { 128 } else { n.attrs };
+        if self.e.db().windows(id).is_some_and(|m| m.symlink.is_some()) {
+            f.file_attributes = n.attrs | 0x400;
+            f.reparse_tag = IO_REPARSE_TAG_SYMLINK;
+        } else {
+            f.reparse_tag = 0;
+        }
         [
             f.creation_time,
             f.last_access_time,
@@ -169,6 +177,7 @@ impl State {
         let space = s.volume_space(self.e.used())?;
         Ok(serde_json::json!({
             "uuid": s.volume.uuid, "pid": std::process::id(), "logical": self.e.used(),
+            "windows_metadata": self.e.db().has_windows_metadata(),
             "quota": s.volume.quota, "available": space.available, "main": main, "format":2, "wal": 0,
             "shm": 0, "allocated": main, "host_free": space.host_free,
             "read_bytes":counts.read_bytes.load(Relaxed),"write_bytes":counts.write_bytes.load(Relaxed),
@@ -303,6 +312,7 @@ fn concurrent_segmented_appends_stay_contiguous() {
             7,
         )),
         sd: Vec::new(),
+        windows_metadata: false,
         counts: Arc::default(),
         v,
     };
@@ -407,10 +417,36 @@ impl Counts {
 struct Fs {
     state: Arc<z::WriterQueue<State>>,
     sd: Vec<u8>,
+    windows_metadata: bool,
     counts: Arc<Counts>,
     v: z::Volume,
 }
 impl Fs {
+    fn security(&self, s: &State, id: NodeId, b: Option<&mut [c_void]>) -> Result<u64> {
+        if self.windows_metadata {
+            let m =
+                s.e.db()
+                    .windows(id)
+                    .ok_or(FspError::NTSTATUS(STATUS_INVALID_SECURITY_DESCR))?;
+            copy_sd(&m.security, b)
+        } else {
+            copy_sd(&self.sd, b)
+        }
+    }
+    fn update_metadata(
+        &self,
+        id: NodeId,
+        edit: impl FnOnce(&mut z::WindowsMetadata) -> Result<()>,
+    ) -> Result<()> {
+        let mut s = self.state()?;
+        let mut m =
+            s.e.db()
+                .windows(id)
+                .ok_or(FspError::NTSTATUS(STATUS_ACCESS_DENIED))?
+                .clone();
+        edit(&mut m)?;
+        s.e.update_windows(id, m).map_err(status)
+    }
     fn finish_open(
         &self,
         s: &mut State,
@@ -444,8 +480,15 @@ impl FileSystemContext for Fs {
         &self,
         n: &U16CStr,
         b: Option<&mut [c_void]>,
-        _: impl FnOnce(&U16CStr) -> Option<FileSecurity>,
+        resolve: impl FnOnce(&U16CStr) -> Option<FileSecurity>,
     ) -> Result<FileSecurity> {
+        // Resolution calls back into get_reparse_point_by_name. Never hold
+        // the writer queue while invoking the WinFsp resolver.
+        if self.windows_metadata
+            && let Some(found) = resolve(n)
+        {
+            return Ok(found);
+        }
         let s = self.state()?;
         let id = z::lookup(s.e.db(), &name(n)?).map_err(status)?;
         let mut f = FileInfo::default();
@@ -453,16 +496,41 @@ impl FileSystemContext for Fs {
         Ok(FileSecurity {
             reparse: false,
             attributes: f.file_attributes,
-            sz_security_descriptor: copy_sd(&self.sd, b)?,
+            sz_security_descriptor: self.security(&s, id, b)?,
         })
     }
-    fn get_security(&self, _: &File, b: Option<&mut [c_void]>) -> Result<u64> {
-        copy_sd(&self.sd, b)
+    fn get_security(&self, c: &File, b: Option<&mut [c_void]>) -> Result<u64> {
+        let s = self.state()?;
+        self.security(&s, c.id, b)
     }
-    fn set_security(&self, _: &File, _: u32, _: ModificationDescriptor) -> Result<()> {
-        // Windows can translate the default INVALID_DEVICE_REQUEST to success
-        // for a filesystem without persistent ACLs. Our descriptor is immutable.
-        Err(FspError::NTSTATUS(STATUS_ACCESS_DENIED))
+    fn set_security(&self, c: &File, info: u32, change: ModificationDescriptor) -> Result<()> {
+        self.update_metadata(c.id, |m| metadata::modify_security(m, info, change))
+    }
+    fn get_reparse_point_by_name(&self, n: &U16CStr, _: bool, b: &mut [u8]) -> Result<u64> {
+        let s = self.state()?;
+        let id = z::lookup(s.e.db(), &name(n)?).map_err(status)?;
+        metadata::get_link(s.e.db(), id, b)
+    }
+    fn get_reparse_point(&self, c: &File, _: &U16CStr, b: &mut [u8]) -> Result<u64> {
+        metadata::get_link(self.state()?.e.db(), c.id, b)
+    }
+    fn set_reparse_point(&self, c: &File, _: &U16CStr, b: &[u8]) -> Result<()> {
+        let target = metadata::parse_link(b)?;
+        self.update_metadata(c.id, |m| {
+            m.symlink = Some(target);
+            Ok(())
+        })
+    }
+    fn delete_reparse_point(&self, c: &File, _: &U16CStr, b: &[u8]) -> Result<()> {
+        if b.len() != 8 || b[..4] != IO_REPARSE_TAG_SYMLINK.to_le_bytes() || b[4..6] != [0, 0] {
+            return Err(FspError::NTSTATUS(STATUS_IO_REPARSE_TAG_MISMATCH));
+        }
+        self.update_metadata(c.id, |m| {
+            m.symlink
+                .take()
+                .ok_or(FspError::NTSTATUS(STATUS_NOT_A_REPARSE_POINT))?;
+            Ok(())
+        })
     }
     fn open(&self, n: &U16CStr, o: u32, g: u32, f: &mut OpenFileInfo) -> Result<File> {
         let mut s = self.state()?;
@@ -478,13 +546,13 @@ impl FileSystemContext for Fs {
         o: u32,
         g: u32,
         a: u32,
-        _sd: Option<&[c_void]>,
+        sd: Option<&[c_void]>,
         alloc: u64,
         extra: Option<&[u8]>,
         reparse: bool,
         f: &mut OpenFileInfo,
     ) -> Result<File> {
-        if reparse || extra.is_some_and(|x| !x.is_empty()) || alloc > i64::MAX as u64 {
+        if (!reparse && extra.is_some_and(|x| !x.is_empty())) || alloc > i64::MAX as u64 {
             return Err(FspError::NTSTATUS(STATUS_NOT_SUPPORTED));
         }
         // SAFETY: this callback is processing Create. Inspect only the original
@@ -492,16 +560,36 @@ impl FileSystemContext for Fs {
         let supplied = unsafe {
             self.with_operation_request(|req| req.Req.Create.SecurityDescriptor.Size != 0)
         };
-        if supplied != Some(false) {
+        if !self.windows_metadata && (supplied != Some(false) || reparse) {
             return Err(FspError::NTSTATUS(STATUS_NOT_SUPPORTED));
         }
+        let metadata = if self.windows_metadata {
+            let sd = sd.ok_or(FspError::NTSTATUS(STATUS_INVALID_SECURITY_DESCR))?;
+            // SAFETY: WinFsp supplies GetSecurityDescriptorLength bytes of
+            // self-relative descriptor, valid until this callback returns.
+            let security =
+                unsafe { std::slice::from_raw_parts(sd.as_ptr().cast::<u8>(), sd.len()) }.to_vec();
+            let symlink = if reparse {
+                Some(metadata::parse_link(extra.unwrap_or_default())?)
+            } else {
+                None
+            };
+            Some(z::WindowsMetadata { security, symlink })
+        } else {
+            None
+        };
         let mut s = self.state()?;
         if s.draining {
             return Err(FspError::NTSTATUS(STATUS_DEVICE_BUSY));
         }
         let id =
-            s.e.create(&name(n)?, o & 1 != 0, attrs(a)?)
-                .map_err(status)?;
+            s.e.create_with_metadata(
+                &name(n)?,
+                o & 1 != 0,
+                attrs(if reparse { a & !0x400 } else { a })?,
+                metadata,
+            )
+            .map_err(status)?;
         if alloc > 0 {
             s.alloc.insert(id, alloc);
         }
@@ -746,6 +834,7 @@ pub fn run(
     managed: Option<crate::Managed>,
     options: z::Options,
     gpu: &str,
+    mount_manager: bool,
 ) -> anyhow::Result<()> {
     let path = z::Store::prepare_backing(&path, managed.as_ref().map(|id| id.expected.as_str()))?;
     let mut pipe = os::Control::new(&drive)?;
@@ -784,6 +873,10 @@ pub fn run(
     let v = e.store().volume.clone();
     let uuid = v.uuid.to_string();
     let mut p = params();
+    let windows_metadata = e.db().has_windows_metadata();
+    p.persistent_acls(windows_metadata)
+        .reparse_points(windows_metadata)
+        .reparse_points_access_check(windows_metadata);
     p.volume_serial_number(v.uuid.as_u128() as u32)
         .volume_creation_time(z::node(e.db(), z::ROOT)?.times[0])
         .flush_and_purge_on_cleanup(true);
@@ -804,6 +897,7 @@ pub fn run(
     let fs = Fs {
         state: state.clone(),
         sd: os::descriptor(false)?,
+        windows_metadata,
         counts: counts.clone(),
         v,
     };
@@ -813,7 +907,25 @@ pub fn run(
     let interrupt = Arc::new(AtomicBool::new(false));
     let flag = interrupt.clone();
     ctrlc::set_handler(move || flag.store(true, Relaxed))?;
-    host.mount(&drive)?;
+    let mount_point = if mount_manager {
+        format!(r"\\?\{drive}")
+    } else {
+        drive.clone()
+    };
+    if let Err(err) = host.mount(mount_point) {
+        drop(host);
+        let state = Arc::try_unwrap(state)
+            .map_err(|_| anyhow::anyhow!("dispatcher still active"))?
+            .into_inner()
+            .map_err(|_| anyhow::anyhow!("writer failure"))?;
+        state.e.shutdown()?;
+        if mount_manager {
+            anyhow::bail!(
+                "Mount Manager could not register {drive}. Run from an elevated terminal with an unused letter. {err}"
+            );
+        }
+        return Err(err.into());
+    }
     host.start_with_threads(WORKERS)?;
     let session = os::SessionDrive::capture(&drive)?;
     let _ = writeln!(
@@ -842,6 +954,7 @@ pub fn run(
                     Ok(stats) => stats,
                     Err(e) => return e.to_string(),
                 };
+                stats["mount_manager"] = mount_manager.into();
                 if let Some(id) = &managed {
                     stats["managed_protocol"] = 1.into();
                     stats["drive"] = drive.as_str().into();

@@ -31,6 +31,7 @@ pub enum Request {
     },
     Export(PathBuf),
     Mount(String),
+    MountSystem(String),
     Open,
     Stop(bool),
     Refresh,
@@ -48,7 +49,7 @@ impl Request {
             Self::Shrink => Action::Shrink,
             Self::Remove { .. } => Action::Remove,
             Self::Export(_) => Action::Export,
-            Self::Mount(_) => Action::Mount,
+            Self::Mount(_) | Self::MountSystem(_) => Action::Mount,
             Self::Open => Action::OpenDrive,
             Self::Stop(_) => Action::Stop,
             Self::Forget => Action::Forget,
@@ -488,10 +489,11 @@ impl Worker {
                     "Auto-mount refused. The volume UUID changed."
                 );
                 self.state.selected = Some(v);
-                self.mount(&drive)
+                self.mount(&drive, false)
             }
             Request::Due(path, uuid) => self.start_offline(Request::Shrink, Some((path, uuid))),
-            Request::Mount(d) => self.mount(&d),
+            Request::Mount(d) => self.mount(&d, false),
+            Request::MountSystem(d) => self.mount(&d, true),
             Request::Open => self.control(false, false),
             Request::Stop(exit) => self.control(true, exit),
             Request::Forget => {
@@ -630,7 +632,11 @@ impl Worker {
         self.state.operation = Some(label.into());
         Ok(())
     }
-    fn mount(&mut self, d: &str) -> Result<()> {
+    fn mount(&mut self, d: &str, mount_manager: bool) -> Result<()> {
+        ensure!(
+            !mount_manager || os::is_elevated(),
+            "Run ZstdDrive as administrator to use Mount Manager."
+        );
         let v = self
             .state
             .selected
@@ -643,6 +649,7 @@ impl Worker {
         os::mount_candidate(&v.path)
             .context("Check the volume owner and private NTFS directory.")?;
         let id = Record {
+            mount_manager,
             schema: 1,
             path: v.path.clone(),
             uuid: v.info.uuid,
@@ -683,6 +690,9 @@ impl Worker {
                 .args(["--threads", &self.config.threads(id.uuid).to_string()])
                 .stdout(File::create_new(out)?)
                 .stderr(File::create_new(err)?);
+            if id.mount_manager {
+                cmd.arg("--mount-manager");
+            }
             save(&self.dir, &self.record, id)?;
             match cmd.spawn() {
                 Ok(child) => Ok(child),
