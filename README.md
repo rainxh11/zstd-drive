@@ -129,6 +129,8 @@ Open PowerShell in the installation folder. With Scoop you can use `zdrive` anyw
 
 For drive arguments you can enter `Z`, `Z:`, `Z:\` or `Z:/` in either case. Use `zdrive stats Z: --json` for a mounted drive and `zdrive inspect "D:\Volumes\projects.zdrive"` for a closed container. If no host answers, check the mount in **Volumes**. A saved drive letter alone doesn't mean the volume is mounted.
 
+To run the Windows filesystem host directly, use `.\zd-windows.exe mount "D:\Volumes\projects.zdrive" --drive Z:`. You can also put the letter directly after the path. Run `.\zd-windows.exe --help` for usage. A drive letter alone starts a read-only WinFsp test that ends when you press Enter.
+
 ~~~powershell
 $dir = Join-Path $env:LOCALAPPDATA ("ZDrive-" + [guid]::NewGuid())
 $volume = Join-Path $dir "projects.zdrive"

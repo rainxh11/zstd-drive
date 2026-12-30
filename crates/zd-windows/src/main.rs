@@ -25,15 +25,76 @@ fn identifier(value: Option<std::ffi::OsString>) -> anyhow::Result<String> {
     Ok(value.to_ascii_lowercase())
 }
 #[cfg(windows)]
+fn help() {
+    println!(
+        r"ZstdDrive {} - Windows filesystem host
+
+    zd-windows.exe mount <file.zdrive> --drive Z:
+    zd-windows.exe mount <file.zdrive> Z:
+    zd-windows.exe Z:
+
+Mount an existing container in the foreground. Choose an unused letter
+such as Z, Z:, or Z:\. A letter alone starts a read-only WinFsp test.
+Press Enter to end the test.
+
+Use zdrive.exe for create, stats, unmount and other volume commands.
+Open ZstdDrive.exe for the desktop app.",
+        env!("CARGO_PKG_VERSION")
+    );
+}
+
+#[cfg(windows)]
+fn drive_flag(
+    arg: &std::ffi::OsStr,
+    args: &mut impl Iterator<Item = std::ffi::OsString>,
+) -> anyhow::Result<Option<std::ffi::OsString>> {
+    if arg == "--drive" {
+        return Ok(Some(args.next().ok_or_else(|| {
+            anyhow::anyhow!("missing value for --drive, for example Z:")
+        })?));
+    }
+    Ok(arg
+        .to_str()
+        .and_then(|s| s.strip_prefix("--drive="))
+        .map(Into::into))
+}
+
+#[cfg(windows)]
 fn main() -> anyhow::Result<()> {
     let mut args = std::env::args_os().skip(1);
-    let command = args.next().ok_or_else(|| anyhow::anyhow!(
-        "This is the filesystem host. Open ZstdDrive.exe or run zdrive mount <file.zdrive> --drive Z:"
-    ))?;
+    let command = args.next().unwrap_or_default();
+    let is_help =
+        |arg: &std::ffi::OsStr| matches!(arg.to_str(), Some("help" | "--help" | "-h" | "/?"));
+    if command.is_empty() || is_help(&command) {
+        help();
+        return Ok(());
+    }
+    if command == "--version" || command == "-V" {
+        println!("zd-windows {}", env!("CARGO_PKG_VERSION"));
+        return Ok(());
+    }
     if command == "mount" || command == "mount-managed" {
-        let path =
-            std::path::PathBuf::from(args.next().ok_or_else(|| anyhow::anyhow!("missing path"))?);
-        let drive = zd_platform::free_drive(&args.next().unwrap_or_default().to_string_lossy())?;
+        let usage = "usage: zd-windows.exe mount <file.zdrive> --drive Z:";
+        let first = args.next().ok_or_else(|| anyhow::anyhow!(usage))?;
+        if command == "mount" && is_help(&first) {
+            help();
+            return Ok(());
+        }
+        // Keep the desktop's private mount-managed protocol strictly positional.
+        let (path, letter) = if command == "mount-managed" {
+            (
+                first,
+                args.next()
+                    .ok_or_else(|| anyhow::anyhow!("missing managed drive letter"))?,
+            )
+        } else if let Some(letter) = drive_flag(&first, &mut args)? {
+            (args.next().ok_or_else(|| anyhow::anyhow!(usage))?, letter)
+        } else {
+            let second = args.next().ok_or_else(|| anyhow::anyhow!(usage))?;
+            (first, drive_flag(&second, &mut args)?.unwrap_or(second))
+        };
+        let path = std::path::PathBuf::from(path);
+        let drive = zd_platform::free_drive(&letter.to_string_lossy())?;
         let managed = if command == "mount-managed" {
             anyhow::ensure!(
                 args.next().is_some_and(|s| s == "--expect-uuid"),
@@ -80,6 +141,10 @@ fn main() -> anyhow::Result<()> {
         zd_platform::runtime()?;
         return adapter::run(path, drive, raw, managed, options, &gpu);
     }
+    anyhow::ensure!(
+        args.next().is_none() && zd_platform::drive(&command.to_string_lossy()).is_ok(),
+        "Use zd-windows.exe --help for mount syntax or zdrive.exe --help for volume commands."
+    );
     let d = zd_platform::free_drive(&command.to_string_lossy())?;
     zd_platform::runtime()?;
     probe::run(d)
