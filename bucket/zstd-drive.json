@@ -1,13 +1,13 @@
 {
-    "version": "0.1.2",
+    "version": "0.1.3",
     "description": "Mount sparse, Zstandard-compressed .zdrive volumes on Windows with WinFsp.",
     "homepage": "https://github.com/rainxh11/zstd-drive",
     "license": "Proprietary",
     "notes": "Install WinFsp separately to mount a volume. Keep independent copies of your data. Unmount all volumes and exit ZstdDrive before updating.",
     "architecture": {
         "64bit": {
-            "url": "https://github.com/rainxh11/zstd-drive/releases/download/v0.1.2/ZstdDrive-0.1.2-portable.zip",
-            "hash": "1338181e2cd24a50bf98838fcf0e967e531d26f2c24020fd67a751cfea54f350"
+            "url": "https://github.com/rainxh11/zstd-drive/releases/download/v0.1.3/ZstdDrive-0.1.3-portable.zip",
+            "hash": "0c806cd371595416695a7a6d06b4364094cf4d3aed7853fe92605529f0a4e49f"
         }
     },
     "bin": [
