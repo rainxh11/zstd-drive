@@ -1,6 +1,6 @@
 # WinFsp VHDX compatibility experiment
 
-Keep live Docker and WSL disks on native NTFS. This folder contains the [Rust x64 driver](rust/README.md), its patched WinFsp 2026 reference and the disposable guest tests. The ZstdDrive installer and Scoop package continue to use separately installed WinFsp. They never install these experimental drivers.
+Keep live Docker and WSL disks on native NTFS. This folder contains the [Rust x64 driver](rust/README.md), its patched WinFsp 2026 reference and the disposable guest tests. The 0.2.0 test package includes the Rust driver and matching user-mode library. Only use it in a test guest.
 
 ## Scope
 

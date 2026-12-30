@@ -1,6 +1,6 @@
 # Rust driver guest validation
 
-I test in an isolated Windows 11 x64 Hyper-V guest with the stock WinFsp 2.2 user-mode library. The desktop and CLI packages still depend on stock WinFsp. Keep this experimental driver away from host volumes, Docker and WSL.
+I test in an isolated Windows 11 x64 Hyper-V guest with the stock WinFsp 2.2 user-mode library. The historical tests below used the stock WinFsp 2.2 user-mode library. Version 0.2.0 packages that library alongside the Rust driver. Keep this experimental driver away from host volumes, Docker and WSL.
 
 ## Repeating a workload
 

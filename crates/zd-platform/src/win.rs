@@ -243,19 +243,9 @@ fn load(path: &Path) -> Result<()> {
 mod managed;
 pub use managed::*;
 
-pub fn runtime_path() -> Result<PathBuf> {
-    use windows_registry::LOCAL_MACHINE;
-    let dir = [r"SOFTWARE\WOW6432Node\WinFsp", r"SOFTWARE\WinFsp"]
-        .iter()
-        .find_map(|k| LOCAL_MACHINE.open(k).ok()?.get_string("InstallDir").ok())
-        .context("WinFsp runtime missing. Install WinFsp 2026 x64")?;
-    let dll = PathBuf::from(dir).join(r"bin\winfsp-x64.dll");
-    ensure!(
-        dll.is_absolute() && dll.is_file(),
-        "WinFsp runtime missing. Install WinFsp 2026 x64"
-    );
-    Ok(dll)
-}
+#[path = "driver.rs"]
+mod driver;
+pub use driver::*;
 pub fn runtime() -> Result<()> {
     load(&runtime_path()?)
 }

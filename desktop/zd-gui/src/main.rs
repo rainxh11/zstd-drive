@@ -210,12 +210,30 @@ mod desktop {
         };
         let exe = std::env::current_exe()?;
         let settings = Settings::load(isolated, exe.clone())?;
+        // Setup has already shown any driver error. Avoid issuing a second
+        // elevation prompt when it launches the desktop for offline use.
+        let checked = std::env::args_os().any(|s| s == "--driver-checked");
+        let driver_ready = if isolated || checked {
+            zd_platform::driver_installed()
+        } else {
+            match zd_platform::ensure_driver(exe.parent().unwrap()) {
+                Ok(()) => true,
+                Err(e) => {
+                    native::alert(&format!(
+                        "Mounting is unavailable. {e:#}\n\nYou can still inspect, check and export closed volumes."
+                    ));
+                    false
+                }
+            }
+        };
         let mut slots = Slot::start(&exe, &settings.value)?;
         // Slot::start has verified this directory's private ACL.
         if let Some(local) = std::env::var_os("LOCALAPPDATA") {
             super::install_panic_log(PathBuf::from(local).join("50LAB ZDrive"));
         }
-        Slot::auto_start(&mut slots);
+        if driver_ready {
+            Slot::auto_start(&mut slots);
+        }
         gpui_platform::application()
             .with_assets(Art)
             .run(move |cx| {

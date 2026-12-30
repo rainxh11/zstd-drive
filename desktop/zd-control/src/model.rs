@@ -502,7 +502,7 @@ impl Snapshot {
             return Some("Unmount the active drive first.");
         }
         if a == Mount && self.runtime_issue.is_some() {
-            return Some("Check the runtime and packaged host.");
+            return Some("Check the bundled driver and mount host.");
         }
         if matches!(
             a,

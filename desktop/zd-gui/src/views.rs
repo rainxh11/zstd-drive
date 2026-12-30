@@ -1249,6 +1249,7 @@ impl Desktop {
             Page::Settings=>self.settings(cx),Page::Details=>self.details(cx),
             Page::About=>col().items_center().gap(px(16.)).child(logo(false,180.)).child(t.title("Experimental build"))
                 .child(t.data(format!("50LAB ZDrive · {} · Sparse format 2",env!("CARGO_PKG_VERSION"))))
+                .child(t.help("GPLv3 · Bundled Rust filesystem driver for test VMs. WinFsp - Windows File System Proxy, Copyright (C) Bill Zissimopoulos · https://github.com/winfsp/winfsp"))
                 .child(t.help("Geist and JetBrainsMono Nerd Font Mono · SIL Open Font License. See the bundled notices for font, icon and GPUI licenses."))
                 .child(self.warning()).child(self.button("Back to settings",A::Settings,false,cx)),
         };

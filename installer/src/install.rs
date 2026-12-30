@@ -50,7 +50,19 @@ fn extract(bytes: &[u8], expected: &str, root: &Path) -> Result<()> {
             .to_ascii_lowercase();
         ensure!(files.insert(path, hash).is_none(), "Duplicate file");
     }
-    for file in [EXE, "zdrive.exe", "zd-windows.exe", "recovery/zdrive.exe"] {
+    for file in [
+        EXE,
+        "zdrive.exe",
+        "zd-windows.exe",
+        "recovery/zdrive.exe",
+        "zd-driver.exe",
+        "driver/winfsp-x64.dll",
+        "driver/winfsp.sxs",
+        "driver/zstddrive.sys",
+        "driver/driver.sha256",
+        "driver/License.txt",
+        "LICENSE",
+    ] {
         ensure!(files.contains_key(Path::new(file)), "Missing {file}");
     }
     let mut remaining = 512 * 1024 * 1024u64;
@@ -79,6 +91,7 @@ fn extract(bytes: &[u8], expected: &str, root: &Path) -> Result<()> {
         fs::File::create_new(target)?.write_all(&data)?;
     }
     ensure!(files.is_empty(), "Incomplete package");
+    zd_platform::verify_driver_kit(root)?;
     Ok(())
 }
 

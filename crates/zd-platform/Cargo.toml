@@ -7,7 +7,10 @@ edition.workspace = true
 [dependencies]
 anyhow.workspace = true
 [target.'cfg(windows)'.dependencies]
-windows-sys = { workspace = true, features = ["Win32_System_Ioctl","Win32_UI_Shell","Win32_UI_WindowsAndMessaging","Wdk_System_SystemServices"] }
+windows-sys = { workspace = true, features = ["Win32_System_Ioctl","Win32_UI_Shell","Win32_UI_WindowsAndMessaging","Wdk_System_SystemServices","Win32_System_Services","Win32_System_SystemInformation","Win32_System_Com"] }
 windows-registry = "0.6"
+sha2 = "0.11"
+[build-dependencies]
+sha2 = "0.11"
 [dev-dependencies]
 tempfile.workspace = true

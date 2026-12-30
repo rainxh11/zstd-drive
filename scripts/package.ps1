@@ -12,8 +12,32 @@ if($Version){
 }
 $null=New-Item -ItemType Directory $dst
 $null=New-Item -ItemType Directory "$dst\recovery"
-$files=@("zdrive.exe","zd-windows.exe")
+$files=@("zdrive.exe","zd-windows.exe","zd-driver.exe")
 foreach ($file in $files){[IO.File]::Copy("$Bin\$file","$dst\$file")}
+$kit=$env:ZDRIVE_DRIVER_KIT
+if(!$kit){throw 'Build with ZDRIVE_DRIVER_KIT pointing at the signed driver kit.'}
+$null=New-Item -ItemType Directory "$dst\driver"
+foreach($file in 'winfsp-x64.dll','winfsp.sxs','driver.sha256','zstddrive.sys'){
+    [IO.File]::Copy("$kit\$file","$dst\driver\$file")
+}
+$driverHash=(Get-FileHash "$dst\driver\zstddrive.sys").Hash
+if($driverHash -cne [IO.File]::ReadAllText("$dst\driver\driver.sha256") -or
+    [IO.File]::ReadAllText("$dst\driver\winfsp.sxs") -cne "0ZDrive"+$driverHash.Substring(0,16)){throw 'Inconsistent driver kit'}
+& "$dst\zd-driver.exe" verify
+if($LASTEXITCODE){throw 'The maintenance helper does not match this driver kit'}
+[IO.File]::Copy("$PSScriptRoot\..\winfsp\rust\License.txt","$dst\driver\License.txt")
+[IO.File]::Copy("$PSScriptRoot\..\winfsp\LGPL-3.0.txt","$dst\driver\LGPL-3.0.txt")
+[IO.File]::Copy("$PSScriptRoot\..\LICENSE","$dst\LICENSE")
+$deps=cargo metadata --locked --format-version 1 --all-features --filter-platform x86_64-pc-windows-msvc --manifest-path "$PSScriptRoot\..\Cargo.toml" | ConvertFrom-Json -Depth 80
+if($LASTEXITCODE){throw 'Cannot read application dependency notices'}
+$notices=[Text.StringBuilder]::new()
+foreach($pkg in ($deps.packages | Where-Object source | Sort-Object name,version)){
+    $null=$notices.AppendLine("===== $($pkg.name) $($pkg.version) =====").AppendLine([string]$pkg.license).AppendLine([string]$pkg.repository)
+    foreach($doc in (Get-ChildItem -LiteralPath (Split-Path $pkg.manifest_path) -File | Where-Object Name -Match '^(licen[sc]e|notice|copying|copyright)([.-].*)?$')){
+        $null=$notices.AppendLine([IO.File]::ReadAllText($doc.FullName))
+    }
+}
+[IO.File]::WriteAllText("$dst\dependencies.txt",$notices.ToString())
 [IO.File]::Copy("$Bin\zdrive.exe","$dst\recovery\zdrive.exe")
 [IO.File]::Copy("$PSScriptRoot\restore-docker-desktop.ps1","$dst\recovery\restore-docker-desktop.ps1")
 if($Gpu){

@@ -9,7 +9,7 @@
 </p>
 
 <p align="center">
-  <a href="https://github.com/rainxh11/zstd-drive/releases/latest"><strong>Download for Windows x64</strong></a> ·
+  <a href="https://github.com/rainxh11/zstd-drive/releases/tag/v0.2.0"><strong>Download for Windows x64</strong></a> ·
   <a href="#install-with-scoop">Scoop</a> ·
   <a href="#command-line">CLI</a> ·
   <a href="#benchmarks">Benchmarks</a>
@@ -24,11 +24,17 @@ Choose a capacity, assign a drive letter and copy files in Explorer. You can giv
 
 ## Install
 
-Use **Windows 11 x64** and a fixed local **NTFS** drive. Install [WinFsp](https://winfsp.dev/rel/) separately for mounting. I tested with WinFsp 2026. You can inspect, check and export a closed volume without WinFsp.
+Use **Windows 11 x64** and a fixed local **NTFS** drive. Version 0.2.0 is a **test-VM prerelease**. The package includes the Rust filesystem driver and the WinFsp user-mode DLL. There is no separate WinFsp installation. Keep live disks and important files on native NTFS.
+
+On minimal Windows images, install the [Microsoft Visual C++ v14 x64 Redistributable](https://aka.ms/vc14/vc_redist.x64.exe) before running setup if `VCRUNTIME140.dll` is missing.
+
+Setup and normal desktop startup check the exact driver build. Approve the Windows administrator prompt to install the missing driver. The app stores it in the Windows drivers folder and starts it on demand. It leaves existing WinFsp services alone. If installation fails, you can still inspect, check and export closed volumes.
+
+A self-signed test certificate does not enable normal kernel loading. If Windows blocks this driver, only use a dedicated test VM with Secure Boot off and [Windows test signing enabled](https://learn.microsoft.com/en-us/windows-hardware/drivers/install/the-testsigning-boot-configuration-option). Changing boot protection can trigger BitLocker recovery. ZstdDrive never changes boot policy or installs a trusted root. Restart the guest after boot changes, then reopen ZstdDrive.
 
 ### Windows setup
 
-1. Open the [latest release](https://github.com/rainxh11/zstd-drive/releases/latest) and download the `-setup.exe` asset. Compare `Get-FileHash .\ZstdDrive-0.1.4-setup.exe` with `SHA256SUMS.txt`.
+1. Open the [0.2.0 prerelease](https://github.com/rainxh11/zstd-drive/releases/tag/v0.2.0) and download the `-setup.exe` asset. Compare `Get-FileHash .\ZstdDrive-0.2.0-setup.exe` with `SHA256SUMS.txt`.
 2. Choose a new or empty folder. By default, use `%LOCALAPPDATA%\Programs\ZstdDrive`. Choose whether to create a desktop shortcut and launch immediately.
 3. Click **Install**. Setup checks the embedded ZIP and each file before moving the complete package into place.
 
@@ -39,15 +45,15 @@ Use **Windows 11 x64** and a fixed local **NTFS** drive. Install [WinFsp](https:
 
 </details>
 
-Prefer a portable copy? Extract the complete `-portable.zip` to a stable NTFS folder and open `ZstdDrive.exe`. Keep the executables, `gpu`, `recovery` and notices together. Neither method adds a command to PATH.
+Prefer a portable copy? Extract the complete `-portable.zip` to a stable NTFS folder and open `ZstdDrive.exe`. Keep the executables, `driver`, `gpu`, `recovery` and notices together. Neither method adds a command to PATH.
 
 ### Install with Scoop
 
-With [Scoop](https://scoop.sh/) installed, add this repository as a bucket and install the portable build.
+With [Scoop](https://scoop.sh/) installed, add this repository as a bucket and install the test build in a disposable VM. The regular `zstd-drive` manifest stays on the previous release.
 
 ~~~powershell
 scoop bucket add zstd-drive https://github.com/rainxh11/zstd-drive
-scoop install zstd-drive/zstd-drive
+scoop install zstd-drive/zstd-drive-test
 zdrive --version
 ~~~
 
@@ -55,10 +61,10 @@ Open **ZstdDrive** from Start or run `ZstdDrive.exe`. Before updating, disable *
 
 ~~~powershell
 scoop update
-scoop update zstd-drive
+scoop update zstd-drive-test
 ~~~
 
-For a manual update, install to a fresh folder and reopen your existing containers. Re-enable startup from the new copy if desired. To remove the app, disable startup, unmount, exit and run `scoop uninstall zstd-drive` or remove the manual installation folder and shortcut. Keep your containers outside that folder.
+For a manual upgrade or removal, disable auto-start, unmount everything, exit, then restart Windows. Before deleting the old package, run its `zd-driver.exe remove` in an elevated terminal. It only removes its own stopped driver. Uninstall with `scoop uninstall zstd-drive-test` or remove the app folder. Keep containers and backups separately.
 
 ## Your first drive
 
@@ -104,7 +110,7 @@ From another elevated terminal, check `.\zdrive.exe stats X: --json` and use `.\
 
 Keep the live Docker disk image on a fixed NTFS drive, outside your mounted ZstdDrive. Choose the location under **Docker Desktop → Settings → Resources → Advanced**. You can keep offline copies on ZstdDrive. A successful file copy alone does not verify that WSL can attach the disk.
 
-**A live Docker VHDX on a ZstdDrive mount caused a Windows blue screen with WinFsp 2026.** The crash occurred during virtual disk expansion after Docker had started successfully. Keep live VHDX files off these mounts. The [experimental WinFsp driver patch](winfsp/README.md) is for isolated VM testing only and is excluded from the desktop and CLI packages.
+**A live Docker VHDX on a ZstdDrive mount caused a Windows blue screen with WinFsp 2026.** The crash occurred during virtual disk expansion after Docker had started successfully. Keep live VHDX files off these mounts. The [Rust driver](winfsp/rust/README.md) preserves the patched transfer logic. It passed isolated [guest VHDX tests](winfsp/rust/GUEST.md). Docker and WSL remain unqualified.
 
 If a move to ZstdDrive left Docker Desktop stopped with `Wsl/0x800703ed` during `--import-in-place`, keep the source mounted. For the two-disk layout with `main\ext4.vhdx` and `disk\docker_data.vhdx`, use PowerShell 7.2 or later from the installation folder. Choose a new top-level directory on NTFS.
 
@@ -189,7 +195,7 @@ Open PowerShell in the installation folder. With Scoop you can use `zdrive` anyw
 
 For drive arguments you can enter `Z`, `Z:`, `Z:\` or `Z:/` in either case. Use `zdrive stats Z: --json` for a mounted drive and `zdrive inspect "D:\Volumes\projects.zdrive"` for a closed container. If no host answers, check the mount in **Volumes**. A saved drive letter alone doesn't mean the volume is mounted.
 
-To run the Windows filesystem host directly, use `.\zd-windows.exe mount "D:\Volumes\projects.zdrive" --drive Z:`. You can also put the letter directly after the path. Run `.\zd-windows.exe --help` for usage. A drive letter alone starts a read-only WinFsp test that ends when you press Enter.
+For CLI-only use, run `zd-driver.exe ensure` once and approve UAC, then check `zd-driver.exe status`. To run the Windows filesystem host directly, use `.\zd-windows.exe mount "D:\Volumes\projects.zdrive" --drive Z:`. You can also put the letter directly after the path. Run `.\zd-windows.exe --help` for usage. A drive letter alone starts a read-only WinFsp test that ends when you press Enter.
 
 ~~~powershell
 $dir = Join-Path $env:LOCALAPPDATA ("ZDrive-" + [guid]::NewGuid())
@@ -243,5 +249,7 @@ if ($LASTEXITCODE) { throw 'Keep the source, partial export and manifest.' }
 Allow space for the full logical size of sparse files. Export recovers names and data, with hashes and metadata in the JSON Lines manifest. On Windows metadata volumes, security descriptors and relative symlinks are recorded only in the manifest. Export never follows or installs the links. Keep the manifest private. For legacy v1 volumes, use the matching original recovery tool and copy verified exports into a fresh v2 volume.
 
 ## Build and test
+
+ZstdDrive 0.2.0 is licensed under [GPLv3](LICENSE). WinFsp - Windows File System Proxy, Copyright (C) Bill Zissimopoulos. See [WinFsp source](https://github.com/winfsp/winfsp) and the [WinFsp license](winfsp/rust/License.txt). The release includes source archives for ZstdDrive and the matching upstream library. Third-party components retain their own licenses.
 
 Follow the [Windows build guide](BUILD.md) for toolchains, packaging and tests. See [WinFsp](https://github.com/winfsp/winfsp) for the filesystem runtime and license. Find bundled dependency notices in `desktop-notices` and `gpu`.

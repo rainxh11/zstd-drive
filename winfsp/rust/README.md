@@ -1,6 +1,6 @@
 # WinFsp driver port for x64 Windows
 
-This is my experimental x64 Rust kernel driver for [WinFsp](https://github.com/winfsp/winfsp) 2.2. The platform-independent `no_std` core lives here. The [kernel crate](kernel/) implements the WDK boundary, driver entry point and dispatch code. It keeps the patched read and write behavior described in [ADR-002](DECISIONS.md) and uses the existing WinFsp user-mode library. I keep the driver outside the application and installer. **Use only in an isolated test VM.** See [coverage](MAP.md) and the [guest test record](GUEST.md) for precise test scope.
+This is my experimental x64 Rust kernel driver for [WinFsp](https://github.com/winfsp/winfsp) 2.2. The platform-independent `no_std` core lives here. The [kernel crate](kernel/) implements the WDK boundary, driver entry point and dispatch code. It keeps the patched read and write behavior described in [ADR-002](DECISIONS.md) and uses the existing WinFsp user-mode library. I package this driver in the 0.2.0 x64 test release with a dedicated maintenance executable. **Use only in an isolated test VM.** See [coverage](MAP.md) and the [guest test record](GUEST.md) for precise test scope.
 
 WinFsp - Windows File System Proxy, Copyright (C) Bill Zissimopoulos. See [License.txt](License.txt). The source baseline and [decisions](DECISIONS.md) are pinned. [Coverage](MAP.md) lists each subsystem.
 

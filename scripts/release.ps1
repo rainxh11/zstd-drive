@@ -17,7 +17,10 @@ $dir=(New-Item -ItemType Directory -Path "$Out\v$version").FullName
 $zip=& "$PSScriptRoot\package.ps1" -Bin $Bin -Gui $Gui -Out $dir -Version $version -Gpu
 $setup=Join-Path $dir "ZstdDrive-$version-setup.exe"
 & "$PSScriptRoot\..\installer\Build-Setup.ps1" -Archive $zip -Out $setup | Out-Host
-$checksums=foreach($path in $zip,$setup){
+$upstream=Join-Path $dir 'WinFsp-2.2-source.zip'
+git -C "$PSScriptRoot\..\target\upstream" archive --format=zip --prefix=winfsp-2.2/ --output=$upstream ada6de157df4fa99f5a866b6ac7af66918d6d838
+if($LASTEXITCODE){throw 'Missing pinned WinFsp source checkout'}
+$checksums=foreach($path in $zip,$setup,$upstream){
     $hash=(Get-FileHash -LiteralPath $path -Algorithm SHA256).Hash.ToLowerInvariant()
     $hash | Set-Content -LiteralPath "$path.sha256" -Encoding ascii
     "$hash  $([IO.Path]::GetFileName($path))"

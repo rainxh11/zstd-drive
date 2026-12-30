@@ -64,7 +64,7 @@ impl Setup {
             busy: false,
             picking: false,
             done: false,
-            runtime: zd_platform::runtime_path().is_ok(),
+            runtime: zd_platform::driver_installed(),
             message: String::new(),
         }
     }
@@ -115,6 +115,9 @@ impl Setup {
                 let worker = cx.background_executor().spawn(async move {
                     let dir = install::install(&path)?;
                     let mut warnings = Vec::new();
+                    if let Err(err) = zd_platform::ensure_driver(&dir) {
+                        warnings.push(format!("Installed for offline use. {err:#}"));
+                    }
                     if shortcut
                         && let Err(err) = std::thread::scope(|scope| {
                             scope
@@ -127,6 +130,7 @@ impl Setup {
                     }
                     if launch
                         && let Err(err) = Command::new(dir.join(install::EXE))
+                            .arg("--driver-checked")
                             .current_dir(&dir)
                             .spawn()
                     {
@@ -141,6 +145,7 @@ impl Setup {
                         match result {
                             Ok(message) => {
                                 s.done = true;
+                                s.runtime = zd_platform::driver_installed();
                                 s.message = message;
                                 if launch && s.message.is_empty() {
                                     cx.quit()
@@ -308,9 +313,11 @@ impl Render for Setup {
                                     .text_color(rgb(if self.runtime { t.ok } else { t.warning })),
                             )
                             .child(if self.runtime {
-                                "WinFsp detected"
+                                "ZstdDrive Rust driver is running"
+                            } else if self.done {
+                                "Driver unavailable. Reopen ZstdDrive to retry."
                             } else {
-                                "Install WinFsp separately before mounting a drive."
+                                "Includes a test-signed Rust driver. Windows will ask for administrator permission. Use only in a test VM."
                             }),
                     )
                     .when(!self.message.is_empty(), |d| {

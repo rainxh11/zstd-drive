@@ -1,6 +1,6 @@
 # ZstdDrive for Windows 11 x64
 
-Extract the complete portable ZIP to NTFS and start `ZstdDrive.exe`. Keep `zdrive.exe`, `zd-windows.exe`, `recovery\zdrive.exe` and the notices together. The desktop expects the custom sparse .zdrive format 2. Install WinFsp separately to mount. Offline tools remain available without it.
+Extract the complete portable ZIP to NTFS and start `ZstdDrive.exe`. Keep `zdrive.exe`, `zd-windows.exe`, `recovery\zdrive.exe` and the notices together. The desktop expects the custom sparse .zdrive format 2. Keep `driver` and `zd-driver.exe` beside the desktop. On startup, approve the administrator prompt to install the bundled test driver in a disposable VM. If Windows blocks the driver, offline tools remain available. See README.md for boot policy and removal.
 
 **Experimental scratch storage.** Use independent copies. Keep tools, source code, programs and build scripts on NTFS. Direct execution from a session drive failed with Windows error 1005. A successful demonstration does not qualify daily workloads or sole copies.
 
