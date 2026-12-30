@@ -221,11 +221,118 @@ impl Desktop {
         }
         d
     }
+    fn volume_links(&self, cx: &mut Context<Self>) -> Vec<Stateful<Div>> {
+        let t = self.t;
+        let mut entries = std::iter::once((None, &self.state))
+            .chain(
+                self.others
+                    .iter()
+                    .enumerate()
+                    .map(|(i, s)| (Some(i), &s.state)),
+            )
+            .filter(|(_, s)| {
+                s.volume_path().is_some() || s.error.is_some() || s.operation.is_some()
+            })
+            .collect::<Vec<_>>();
+        entries.sort_by_key(|(_, s)| s.volume_path());
+        entries
+            .into_iter()
+            .map(|(i, s)| {
+                let path = s.volume_path();
+                let title = path
+                    .and_then(Path::file_stem)
+                    .unwrap_or_default()
+                    .to_string_lossy();
+                let title = if title.is_empty() {
+                    "Volume".to_owned()
+                } else {
+                    title.into_owned()
+                };
+                let mounted = s.session.as_ref().filter(|v| v.verified());
+                let quota = s
+                    .session
+                    .as_ref()
+                    .and_then(|v| {
+                        v.stats
+                            .as_ref()
+                            .map(|v| v.quota)
+                            .or_else(|| v.info.as_ref().map(|v| v.quota))
+                    })
+                    .or_else(|| s.selected.as_ref().map(|v| v.info.quota));
+                let size = quota
+                    .map(|n| {
+                        for (bits, unit) in [(40, "TB"), (30, "GB"), (20, "MB")] {
+                            if n.is_multiple_of(1 << bits) {
+                                return format!("{} {unit}", n >> bits);
+                            }
+                        }
+                        bytes(n)
+                    })
+                    .unwrap_or_default();
+                let (tag, color) = if let Some(v) = mounted {
+                    (v.id.drive.as_str(), t.ok)
+                } else if s.missing.is_some() {
+                    ("Missing", t.error)
+                } else if s.retry.is_some() {
+                    ("Retrying", t.warning)
+                } else if s.failing() {
+                    ("Error", t.error)
+                } else if s.session.is_some() || s.operation.is_some() {
+                    ("Busy", t.warning)
+                } else {
+                    ("Offline", t.sub)
+                };
+                let label = format!("{title} · {tag} · {size}");
+                let selected = i.is_none()
+                    && matches!(self.page, Page::Volumes | Page::Active | Page::Details);
+                let cmd = i.map_or(
+                    Do::Nav(if s.session.is_some() {
+                        Page::Active
+                    } else {
+                        Page::Volumes
+                    }),
+                    Do::Switch,
+                );
+                let link = self
+                    .clickable("volume-link", &label, cmd, cx)
+                    .flex_none()
+                    .min_w_0()
+                    .ml(px(10.))
+                    .px(px(8.))
+                    .py(px(6.))
+                    .when(selected, |d| d.bg(tint(t.fg, 0.075)))
+                    .child(
+                        col()
+                            .flex_1()
+                            .gap(px(3.))
+                            .child(t.text(div(), 13., 17.).truncate().child(title))
+                            .child(
+                                row()
+                                    .gap(px(6.))
+                                    .flex_wrap()
+                                    .child(
+                                        t.text(div(), 11., 16.)
+                                            .px(px(6.))
+                                            .rounded_full()
+                                            .bg(tint(color, 0.15))
+                                            .text_color(rgb(color))
+                                            .child(tag.to_owned()),
+                                    )
+                                    .child(
+                                        t.text(div(), 11., 16.).text_color(rgb(t.sub)).child(size),
+                                    ),
+                            ),
+                    );
+                tooltip(link, path.map_or(label, |p| p.display().to_string()), t)
+            })
+            .collect()
+    }
     fn nav(&self, cx: &mut Context<Self>) -> Div {
         let t = self.t;
         let mut rail = div()
             .flex()
             .flex_none()
+            .min_h_0()
             .gap(px(4.))
             .p(px(12.))
             .bg(tint(t.rail, t.alpha))
@@ -250,6 +357,7 @@ impl Desktop {
                 || (page == Page::Settings && self.page == Page::About);
             let b = self
                 .clickable("nav", label, Do::Nav(page), cx)
+                .flex_none()
                 .min_h(px(38.))
                 .px(px(10.))
                 .gap(px(10.))
@@ -273,7 +381,18 @@ impl Desktop {
                 tooltip(b, label.into(), t)
             } else {
                 b.child(div().flex_1().child(label.to_owned()))
-            })
+            });
+            if !self.narrow && page == Page::Volumes {
+                let links = self.volume_links(cx);
+                if !links.is_empty() {
+                    let list = col()
+                        .id("volume-list")
+                        .min_h_0()
+                        .gap(px(3.))
+                        .children(links);
+                    rail = rail.child(self.nav_scroll.attach(list, t));
+                }
+            }
         }
         rail
     }
@@ -441,6 +560,7 @@ impl Desktop {
             ),
         )
         .child(self.shrink_controls(info.uuid, &v.path, cx))
+        .child(self.thread_control(Some(info.uuid), cx))
         .child(self.gpu_volume(info.uuid, &v.path, cx))
         .child(self.warning())
     }
@@ -631,6 +751,10 @@ impl Desktop {
             if let Some(c) = compression(s.info.as_ref(), v.raw) {
                 extra = extra.child(self.kv("Compression", c))
             }
+            if v.compression_threads > 0 {
+                extra =
+                    extra.child(self.kv("Compression threads", v.compression_threads.to_string()));
+            }
             if let Some(v) = &s.info {
                 extra = extra.child(self.kv("Chunk size", bytes(v.chunk)))
             }
@@ -672,6 +796,7 @@ impl Desktop {
             .when(s.verified(), |d| {
                 d.child(self.shrink_controls(s.id.uuid, &s.id.path, cx))
             })
+            .child(self.thread_control(Some(s.id.uuid), cx))
             .child(self.gpu_volume(s.id.uuid, &s.id.path, cx))
             .child(self.warning())
     }
@@ -852,7 +977,7 @@ impl Desktop {
                     .child(self.button("Remove", Do::RemoveAuto(i), false, cx)),
             );
         }
-        col().gap(px(14.)).child(t.title("Settings")).child(self.gpu_default(cx)).child(startup)
+        col().gap(px(14.)).child(t.title("Settings")).child(self.thread_control(None,cx)).child(self.gpu_default(cx)).child(startup)
             .when(!config.shrink.is_empty(),|d|d.child(self.saved_schedules(cx))).child("Appearance")
             .child(t.panel().child(self.kv("Acrylic opacity",format!("{}%",p.opacity))).child(slider)
                 .child(self.toggle("Reduce transparency",p.reduce_transparency,Do::Transparency,cx))
@@ -1019,27 +1144,11 @@ impl Desktop {
                 cx,
             )))
         }
-        let mut other = self.actions();
-        let mut visible = false;
-        for (i, slot) in self.others.iter().enumerate() {
-            let label = if let Some(v) = &slot.state.missing {
-                format!("{} · Missing", filename(&v.path))
-            } else if let Some(s) = &slot.state.session {
-                format!("{} · {}", s.id.drive, s.status())
-            } else if slot.state.error.is_some() {
-                format!("{} · View error", slot.state.letter)
-            } else if let Some(v) = &slot.state.selected {
-                format!("{} · Offline", filename(&v.path))
-            } else if slot.state.operation.is_some() {
-                "View progress".into()
-            } else {
-                continue;
-            };
-            visible = true;
-            other = other.child(self.button(&label, Do::Switch(i), false, cx));
-        }
-        if visible {
-            body = body.child(other)
+        if self.narrow && matches!(self.page, Page::Volumes | Page::Active | Page::Details) {
+            let links = self.volume_links(cx);
+            if links.len() > 1 {
+                body = body.child(self.actions().children(links));
+            }
         }
         if let Some(msg) = &self.settings.error {
             body = body.child(t.help(msg.clone()).bg(rgb(t.card)).text_color(rgb(t.error)))
@@ -1141,6 +1250,24 @@ impl Render for Desktop {
             .on_key_down(cx.listener(Self::key))
             .border_1()
             .border_color(tint(t.fg, ALPHA_RIM));
+        if let Some(text) = &self.fatal {
+            let log = col()
+                .id("failure-output")
+                .flex_1()
+                .min_h_0()
+                .p(px(12.))
+                .bg(rgb(t.inset))
+                .rounded(px(8.))
+                .child(t.data(text.clone()).flex_none().min_w_0());
+            let dialog = col().id("host-failure").role(Role::Dialog).aria_label("zd-windows.exe failed")
+                .size_full().bg(rgb(t.card)).p(px(22.)).gap(px(12.))
+                .child(row().child(glyph("warning").text_color(rgb(t.error))).child(t.title("zd-windows.exe failed")))
+                .child(t.help("All five retries failed. Choose OK to exit ZstdDrive. Other mounted volumes will keep running."))
+                .child(self.dialog_scroll.attach(log, t))
+                .child(row().justify_end().child(self.button("Copy details", Do::CopyError,false,cx))
+                    .child(self.button("OK", Do::FatalOk,true,cx).min_w(px(88.))));
+            return root.child(dialog);
+        }
         if let Some(decision) = self.modal {
             return root
                 .child(self.caption(w.is_maximized(), cx))

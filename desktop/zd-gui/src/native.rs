@@ -122,7 +122,79 @@ fn assign(dst: &mut [u16], text: &str) {
         *d = u
     }
 }
+// Composite an opaque badge over the small shell icon at the current tray DPI.
+fn error_icon(base: HICON, side: i32) -> Option<HICON> {
+    // SAFETY: the top-down DIB owns side * side BGRA pixels. Restore the previous
+    // selection before deleting the DC. CreateIconIndirect copies both bitmaps.
+    unsafe {
+        let dc = CreateCompatibleDC(null_mut());
+        if dc.is_null() {
+            return None;
+        }
+        let info = BITMAPINFO {
+            bmiHeader: BITMAPINFOHEADER {
+                biSize: size_of::<BITMAPINFOHEADER>() as u32,
+                biWidth: side,
+                biHeight: -side,
+                biPlanes: 1,
+                biBitCount: 32,
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        let mut bits = null_mut();
+        let bitmap = CreateDIBSection(dc, &info, DIB_RGB_COLORS, &mut bits, null_mut(), 0);
+        if bitmap.is_null() {
+            DeleteDC(dc);
+            return None;
+        }
+        let old = SelectObject(dc, bitmap);
+        let drawn = DrawIconEx(dc, 0, 0, base, side, side, 0, null_mut(), DI_NORMAL);
+        GdiFlush();
+        SelectObject(dc, old);
+        DeleteDC(dc);
+        let pixels = std::slice::from_raw_parts_mut(bits.cast::<u32>(), (side * side) as usize);
+        for (i, pixel) in pixels.iter_mut().enumerate() {
+            let x = (i as i32 % side) as f32 + 0.5;
+            let y = (i as i32 / side) as f32 + 0.5;
+            let radius = side as f32 * 0.30;
+            let dx = (x - side as f32 + radius) / radius;
+            let dy = (y - side as f32 + radius) / radius;
+            let dist = dx * dx + dy * dy;
+            if dist <= 1.0 {
+                *pixel = if dx.abs() < 0.19
+                    && ((-0.66..0.15).contains(&dy) || (0.32..0.68).contains(&dy))
+                {
+                    0xffffffff
+                } else if dist > 0.84 {
+                    0xff49121b
+                } else {
+                    0xffed304c
+                };
+            }
+        }
+        let mask_bits = vec![0u8; (side as usize).div_ceil(16) * 2 * side as usize];
+        let mask = CreateBitmap(side, side, 1, 1, mask_bits.as_ptr().cast());
+        let icon = if !mask.is_null() && drawn != 0 {
+            CreateIconIndirect(&ICONINFO {
+                fIcon: 1,
+                hbmMask: mask,
+                hbmColor: bitmap,
+                ..Default::default()
+            })
+        } else {
+            null_mut()
+        };
+        if !mask.is_null() {
+            DeleteObject(mask);
+        }
+        DeleteObject(bitmap);
+        (!icon.is_null()).then_some(icon)
+    }
+}
+
 pub struct Tray {
+    failing: bool,
     data: NOTIFYICONDATAW,
     pub online: bool,
     installed: bool,
@@ -147,18 +219,21 @@ impl Tray {
             };
             let mut tray = Self {
                 data,
+                failing: false,
                 online: false,
                 installed,
                 tip: String::new(),
             };
-            tray.update("ZstdDrive · Status unavailable", true);
+            tray.update("ZstdDrive · Status unavailable", true, false);
             tray
         }
     }
-    pub fn update(&mut self, tip: &str, reset: bool) {
-        if !self.installed || (!reset && self.online && self.tip == tip) {
+    pub fn update(&mut self, tip: &str, reset: bool, failing: bool) {
+        if !self.installed || (!reset && self.online && self.tip == tip && failing == self.failing)
+        {
             return;
         }
+        self.failing = failing;
         self.tip = tip.into();
         assign(&mut self.data.szTip, tip);
         self.data.uFlags = NIF_ICON | NIF_MESSAGE | NIF_TIP | NIF_SHOWTIP;
@@ -178,8 +253,16 @@ impl Tray {
                 self.online = false;
                 return;
             }
+            let base = self.data.hIcon;
+            if failing && let Some(icon) = error_icon(base, sz) {
+                self.data.hIcon = icon;
+            }
             self.online = Shell_NotifyIconW(NIM_MODIFY, &self.data) != 0
                 || Shell_NotifyIconW(NIM_ADD, &self.data) != 0;
+            if self.data.hIcon != base {
+                DestroyIcon(self.data.hIcon);
+                self.data.hIcon = base;
+            }
             if self.online {
                 self.data.Anonymous.uVersion = NOTIFYICON_VERSION_4;
                 self.online = Shell_NotifyIconW(NIM_SETVERSION, &self.data) != 0;
@@ -303,6 +386,31 @@ pub fn popup(window: &gpui::Window, r: RECT) -> bool {
             r.bottom - r.top,
             SWP_SHOWWINDOW | SWP_FRAMECHANGED,
         ) != 0;
+        // The popup still has a non-client resize frame on some Windows themes.
+        // Size the client area to the menu, keeping the bottom anchor fixed.
+        let mut client = RECT::default();
+        let mut mi = MONITORINFO {
+            cbSize: size_of::<MONITORINFO>() as u32,
+            ..Default::default()
+        };
+        if ok
+            && GetClientRect(h, &mut client) != 0
+            && GetMonitorInfoW(MonitorFromWindow(h, MONITOR_DEFAULTTONEAREST), &mut mi) != 0
+        {
+            let height = r.bottom - r.top;
+            let extra = (height - client.bottom).clamp(0, (r.top - mi.rcWork.top).max(0));
+            if extra > 0 {
+                SetWindowPos(
+                    h,
+                    HWND_TOPMOST,
+                    r.left,
+                    r.top - extra,
+                    r.right - r.left,
+                    height + extra,
+                    SWP_NOACTIVATE,
+                );
+            }
+        }
         SetForegroundWindow(h);
         ok
     }
@@ -376,4 +484,20 @@ pub fn registry(path: &str, name: &str, default: u32) -> u32 {
         .open(path)
         .and_then(|k| k.get_u32(name))
         .unwrap_or(default)
+}
+
+#[cfg(test)]
+#[::core::prelude::v1::test]
+fn tray_badge_at_windows_scales() {
+    // SAFETY: the shared stock icon remains owned by Windows. Each generated
+    // icon is a private copy which the test releases after use.
+    unsafe {
+        let base = LoadIconW(null_mut(), IDI_APPLICATION);
+        assert!(!base.is_null());
+        for side in [16, 20, 24, 32, 48] {
+            let icon = error_icon(base, side).expect("badge");
+            assert_ne!(icon, base);
+            assert_ne!(DestroyIcon(icon), 0);
+        }
+    }
 }

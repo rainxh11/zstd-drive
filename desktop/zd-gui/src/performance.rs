@@ -4,6 +4,42 @@ use std::time::Instant;
 use zd_control::{Session, bytes};
 
 impl Desktop {
+    pub(crate) fn thread_control(&self, id: Option<uuid::Uuid>, cx: &mut Context<Self>) -> Div {
+        let config = &self.settings.value;
+        let n = id.map_or(config.compression_threads, |id| config.threads(id));
+        let effective = if n == 0 {
+            std::thread::available_parallelism()
+                .map_or(1, usize::from)
+                .min(32)
+        } else {
+            n as usize
+        };
+        let kind = if id.is_some() {
+            Select::VolumeThreads
+        } else {
+            Select::Threads
+        };
+        let help = if id.is_some() {
+            format!(
+                "Up to {effective} threads for this volume. Global follows Settings. Auto uses available CPU threads."
+            )
+        } else {
+            format!(
+                "Up to {effective} threads per volume. Auto uses available CPU threads, up to 32. Small writes may use fewer."
+            )
+        };
+        self.t
+            .panel()
+            .child(
+                row()
+                    .flex_wrap()
+                    .justify_between()
+                    .child("Compression threads")
+                    .child(self.selector(kind, cx)),
+            )
+            .child(self.t.help(help))
+    }
+
     pub(crate) fn gpu_default(&self, cx: &mut Context<Self>) -> Div {
         let t = self.t;
         let explanation = "Applies to volumes using the global setting. DirectStorage checks large reads in parallel. CPU output is used until a faster GPU path qualifies.";
@@ -146,7 +182,7 @@ impl Desktop {
                 ))
                 .child(self.button("Refresh drives", Do::Rescan, false, cx)),
         );
-        let instructions = "Compare verified reads from a temporary 16 MiB .zdrive on the selected disk. The test removes its own volume after verification.";
+        let instructions = "Compare CPU compression and CPU/GPU reads using temporary .zdrive files on the selected disk. Each test verifies the data before cleanup.";
         let mut view = col()
             .gap(px(14.))
             .child(t.title("Drive benchmark"))
@@ -160,15 +196,50 @@ impl Desktop {
                 div()
                     .id("bench-progress")
                     .role(Role::Status)
-                    .child("Checking host storage and available decoders…"),
+                    .child("Testing storage, decoders and compression threads…"),
             );
         }
         if let Some(result) = b.chosen.and_then(|l| b.results.get(&l)) {
+            if !result.writes.is_empty() {
+                let mut writes = t.panel().child(div().id("write-title").role(Role::Heading)
+                    .aria_label("CPU compression").child("CPU compression"))
+                    .child(t.help("Median MiB/s · Level 3 · 64 KiB chunks · Five 16 MiB passes. Write includes compression, storage and flush."))
+                    .child(row()
+                        .child(t.help("Threads").flex_1())
+                        .child(t.help("Encode").flex_1())
+                        .child(t.help("Write").flex_1()));
+                let peak = result.writes.iter().map(|v| v.mib_s).fold(0.0, f64::max);
+                for r in &result.writes {
+                    writes = writes.child(
+                        row()
+                            .id(("write-rate", r.threads as usize))
+                            .role(Role::Status)
+                            .aria_label(format!(
+                                "{} {} · Encode {:.1} MiB/s · Write {:.1} MiB/s",
+                                r.threads,
+                                if r.threads == 1 { "thread" } else { "threads" },
+                                r.encode_mib_s,
+                                r.mib_s
+                            ))
+                            .child(t.data(r.threads.to_string()).flex_1())
+                            .child(t.data(format!("{:.1}", r.encode_mib_s)).flex_1())
+                            .child(
+                                t.data(format!("{:.1}", r.mib_s))
+                                    .flex_1()
+                                    .when(r.mib_s == peak, |d| d.text_color(rgb(t.accent))),
+                            ),
+                    );
+                }
+                view = view.child(writes);
+            }
             let mut chart = t.panel().child(
                 row()
                     .justify_between()
                     .flex_wrap()
-                    .child(format!("{}  ·  Disk {}", result.drive, result.disk))
+                    .child(format!(
+                        "Decompression  ·  {}  ·  Disk {}",
+                        result.drive, result.disk
+                    ))
                     .child(t.help("Median · MiB/s")),
             );
             let direct = &result.direct;

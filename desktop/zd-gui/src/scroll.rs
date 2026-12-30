@@ -24,7 +24,8 @@ struct State {
 
 fn dimensions(view: Pixels, max: Pixels, offset: Pixels) -> Option<(Pixels, Pixels, Pixels)> {
     let height = view - px(12.);
-    if max <= px(0.) || height <= px(24.) {
+    // Ignore subpixel overflow from rounding a popup to a physical pixel.
+    if max <= px(1.) || height <= px(24.) {
         return None;
     }
     let length = (height * (view / (view + max))).max(px(24.));
@@ -166,6 +167,7 @@ mod tests {
     #[::core::prelude::v1::test]
     fn thumb_tracks_viewport() {
         assert!(dimensions(px(200.), px(0.), px(0.)).is_none());
+        assert!(dimensions(px(200.), px(0.8), px(0.)).is_none());
         let (length, travel, y) = dimensions(px(200.), px(200.), px(-100.)).unwrap();
         assert_eq!((length, travel, y), (px(94.), px(94.), px(47.)));
         let (length, travel, y) = dimensions(px(200.), px(10000.), px(-10000.)).unwrap();

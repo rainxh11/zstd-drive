@@ -94,6 +94,8 @@ impl Record {
 #[derive(Clone, Debug, Deserialize)]
 pub struct Stats {
     #[serde(default)]
+    pub compression_threads: usize,
+    #[serde(default)]
     pub read_bytes: u64,
     #[serde(default)]
     pub write_bytes: u64,
@@ -380,7 +382,8 @@ pub struct Row {
     pub disabled: Option<&'static str>,
     pub divider: bool,
 }
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct VolumeRef {
     pub path: PathBuf,
     pub uuid: Uuid,
@@ -388,6 +391,8 @@ pub struct VolumeRef {
 
 #[derive(Clone, Debug, Default)]
 pub struct Snapshot {
+    pub retry: Option<u8>,
+    pub fatal: Option<String>,
     pub selected: Option<Volume>,
     pub missing: Option<VolumeRef>,
     pub removed: Option<VolumeRef>,
@@ -407,6 +412,25 @@ pub struct Snapshot {
     pub runtime_issue: Option<String>,
 }
 impl Snapshot {
+    pub fn failing(&self) -> bool {
+        self.retry.is_some()
+            || self.fatal.is_some()
+            || self.blocked
+            || self.error.is_some()
+            || self.session.as_ref().is_some_and(|s| {
+                matches!(s.phase, Phase::Waiting | Phase::Stale)
+                    || s.stats.as_ref().is_some_and(|v| v.latched)
+            })
+    }
+
+    pub fn volume_path(&self) -> Option<&std::path::Path> {
+        self.session
+            .as_ref()
+            .map(|s| s.id.path.as_path())
+            .or_else(|| self.selected.as_ref().map(|v| v.path.as_path()))
+            .or_else(|| self.missing.as_ref().map(|v| v.path.as_path()))
+    }
+
     pub fn removal_target(&self) -> Option<VolumeRef> {
         self.missing.clone().or_else(|| {
             self.selected.as_ref().map(|v| VolumeRef {

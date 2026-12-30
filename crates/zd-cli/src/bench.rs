@@ -111,6 +111,57 @@ impl Trial {
  "decode_us":self.decode/n.max(1) as u64,"readback_us":self.readback/n.max(1) as u64})
     }
 }
+// Run the same data through the real write path. Exclude setup and verification
+// from the timer. Each pass overwrites the same range so disk use stays bounded.
+fn write_sweep(path: &Path, owner: &[u8]) -> Result<Vec<Value>> {
+    let v = z::Store::format(path, owner, 64 << 20, 65536, 3)?;
+    let mut engine = z::Engine::mount_checked(path, owner, &v.uuid.to_string())?;
+    let id = engine.create(r"\write.bin", false, 0)?;
+    let input = corpus(&mut 231, 16 << 20);
+    let mut output = vec![0; 1 << 20];
+    let mut rows = Vec::new();
+    for threads in [1, 2, 4, 6, 8, 12] {
+        engine.policy.set_threads(threads)?;
+        let mut samples = Vec::new();
+        let mut encode = Vec::new();
+        for pass in 0..6 {
+            let before = engine.policy.stats()?.batch_encode_ns;
+            let start = Instant::now();
+            for (i, data) in input.chunks(output.len()).enumerate() {
+                ensure!(
+                    engine.write(id, Some((i << 20) as u64), data, false)? == data.len(),
+                    "short benchmark write"
+                );
+            }
+            engine.flush()?;
+            let elapsed = start.elapsed().as_micros().max(1) as u64;
+            for (i, data) in input.chunks(output.len()).enumerate() {
+                ensure!(
+                    z::read(engine.db(), &v, id, (i << 20) as u64, &mut output)? == data.len()
+                        && data == output,
+                    "write verification failed at {threads} threads"
+                );
+            }
+            if pass != 0 {
+                samples.push(elapsed);
+                encode.push((engine.policy.stats()?.batch_encode_ns - before).max(1));
+            }
+        }
+        samples.sort_unstable();
+        encode.sort_unstable();
+        rows.push(
+            json!({"threads": threads, "encode_mib_s": 16e9 / encode[2] as f64, "encode_ns": encode, "mib_s": 16e6 / samples[2] as f64, "samples_us": samples}),
+        );
+    }
+    engine.shutdown()?;
+    let store = offline(path)?;
+    ensure!(
+        store.volume.uuid == v.uuid && store.check(true)?.logical == input.len() as u64,
+        "write test volume changed"
+    );
+    Ok(rows)
+}
+
 pub fn run(drive: &str, qualify: bool) -> Result<()> {
     let d = os::drive(drive)?;
     let l = d.chars().next().context("letter")?;
@@ -360,10 +411,16 @@ pub fn run(drive: &str, qualify: bool) -> Result<()> {
     drop(store);
     drop(lease);
     fs::remove_file(&path)?;
+    let writes = write_sweep(&path, &owner)?;
+    ensure!(
+        os::backing(&path, false)? == path && os::physical_disk(l)? == disk,
+        "benchmark location changed"
+    );
+    fs::remove_file(&path)?;
     fs::remove_dir(&dir)?;
     println!(
         "{}",
-        json!({"drive":d,"disk":disk,"uuid":uuid,"logical":bytes,"allocated":allocated,"write_ms":write_ms,"blake3":actual.finalize().to_hex().to_string(),"seed":231,"frames":chunks,"rows":rows,"profiles":profiles,"batch_sweep":batches,"direct":direct})
+        json!({"writes":writes,"drive":d,"disk":disk,"uuid":uuid,"logical":bytes,"allocated":allocated,"write_ms":write_ms,"blake3":actual.finalize().to_hex().to_string(),"seed":231,"frames":chunks,"rows":rows,"profiles":profiles,"batch_sweep":batches,"direct":direct})
     );
     Ok(())
 }

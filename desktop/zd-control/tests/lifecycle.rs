@@ -16,6 +16,7 @@ fn sample() -> (Session, Stats) {
         process: Some((3, 5)),
     };
     let stats = Stats {
+        compression_threads: 0,
         read_bytes: 0,
         write_bytes: 0,
         gpu: Default::default(),
@@ -180,4 +181,26 @@ fn stats_and_appearance() {
             }
         );
     }
+}
+
+#[test]
+fn badge_follows_host_failure_and_recovery() {
+    let mut state = mounted();
+    assert!(!state.failing());
+    state.retry = Some(1);
+    assert!(state.failing());
+    state.retry = None;
+    assert!(!state.failing());
+    state
+        .session
+        .as_mut()
+        .unwrap()
+        .stats
+        .as_mut()
+        .unwrap()
+        .latched = true;
+    assert!(state.failing());
+    state.session = None;
+    state.fatal = Some("failed".into());
+    assert!(state.failing());
 }

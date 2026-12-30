@@ -62,6 +62,9 @@ fn same_path(a: &Path, b: &Path) -> bool {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct Configuration {
+    pub volumes: Vec<crate::VolumeRef>,
+    pub compression_threads: u8,
+    pub thread_overrides: std::collections::BTreeMap<Uuid, u8>,
     pub gpu_enabled: bool,
     pub gpu_overrides: std::collections::BTreeMap<Uuid, bool>,
     pub start_with_windows: bool,
@@ -72,6 +75,9 @@ pub struct Configuration {
 impl Default for Configuration {
     fn default() -> Self {
         Self {
+            volumes: Vec::new(),
+            compression_threads: 0,
+            thread_overrides: Default::default(),
             gpu_enabled: false,
             gpu_overrides: Default::default(),
             start_with_windows: true,
@@ -83,6 +89,8 @@ impl Default for Configuration {
 }
 impl Configuration {
     pub fn remove_volume(&mut self, target: &crate::VolumeRef) {
+        self.volumes
+            .retain(|v| v.uuid != target.uuid || !same_path(&v.path, &target.path));
         self.auto_mount
             .retain(|a| a.uuid != target.uuid || !same_path(&a.path, &target.path));
         self.shrink
@@ -91,6 +99,7 @@ impl Configuration {
             && !self.shrink.iter().any(|s| s.uuid == target.uuid)
         {
             self.gpu_overrides.remove(&target.uuid);
+            self.thread_overrides.remove(&target.uuid);
         }
     }
 
@@ -112,6 +121,12 @@ impl Configuration {
             self.shrink.push(item);
         }
     }
+    pub fn threads(&self, id: Uuid) -> u8 {
+        self.thread_overrides
+            .get(&id)
+            .copied()
+            .unwrap_or(self.compression_threads)
+    }
     pub fn decoder(&self, id: Uuid) -> &'static str {
         if self
             .gpu_overrides
@@ -126,9 +141,27 @@ impl Configuration {
     }
     pub fn validate(&self) -> Result<()> {
         ensure!(
+            self.compression_threads <= 32
+                && self
+                    .thread_overrides
+                    .iter()
+                    .all(|(id, n)| !id.is_nil() && *n <= 32),
+            "Compression threads must be automatic or 1 through 32."
+        );
+        ensure!(
             (60..=100).contains(&self.appearance.opacity),
             "Invalid appearance opacity"
         );
+        for (i, item) in self.volumes.iter().enumerate() {
+            ensure!(
+                item.path.is_absolute()
+                    && !item.uuid.is_nil()
+                    && !self.volumes[..i]
+                        .iter()
+                        .any(|v| v.uuid == item.uuid || same_path(&item.path, &v.path)),
+                "Each volume needs a unique identifier and absolute path."
+            );
+        }
         for (i, item) in self.shrink.iter().enumerate() {
             ensure!(
                 item.path.is_absolute()
@@ -418,9 +451,14 @@ impl Slot {
                 managed.insert(id);
             }
         }
-        // Scheduled offline volumes have no drive letter or automatic mount.
+        // Remembered and scheduled volumes do not imply permission to auto-mount.
         // Let a journal or an explicit auto-mount own a matching slot instead.
-        for item in &config.shrink {
+        let mut offline = config.volumes.clone();
+        offline.extend(config.shrink.iter().map(|s| crate::VolumeRef {
+            uuid: s.uuid,
+            path: s.path.clone(),
+        }));
+        for item in &offline {
             if managed.contains(&item.uuid)
                 || config
                     .auto_mount
@@ -434,6 +472,7 @@ impl Slot {
             {
                 continue;
             }
+            managed.insert(item.uuid);
             let mut scheduled = slot(base.join(format!("managed-{}", item.uuid)), None)?;
             if !scheduled.state.blocked
                 && scheduled.state.session.is_none()
@@ -443,11 +482,29 @@ impl Slot {
                     scheduled.state.generation,
                     Request::InspectScheduled(item.path.clone(), item.uuid),
                 );
-                scheduled.state.operation = Some("Checking scheduled volume…".into());
+                scheduled.state.operation = Some("Checking saved volume…".into());
             }
             slots.push(scheduled);
         }
         Ok(slots)
+    }
+    pub fn empty(config: &Configuration) -> Result<Self> {
+        let exe = std::env::current_exe()?;
+        let dir = PathBuf::from(std::env::var_os("LOCALAPPDATA").context("Missing LOCALAPPDATA")?)
+            .join("50LAB ZDrive")
+            .join(format!("managed-{}", Uuid::new_v4()));
+        let controller = Controller::with_paths(
+            dir,
+            exe.with_file_name("zd-windows.exe"),
+            exe.with_file_name("zdrive.exe"),
+        )?;
+        let state = controller.initial()?;
+        controller.send(state.generation, Request::Decoder(config.clone()));
+        Ok(Self {
+            controller,
+            state,
+            entry: None,
+        })
     }
     pub fn auto_start(slots: &mut [Slot]) {
         let blocked = slots.iter().any(|v| v.state.blocked);
@@ -588,4 +645,29 @@ fn gpu_override() {
     let loaded: Configuration = toml::from_str(&toml::to_string(&settings).unwrap()).unwrap();
     assert_eq!(loaded.decoder(a), "off");
     assert_eq!(loaded.decoder(Uuid::new_v4()), "auto");
+}
+
+#[test]
+fn threads_and_saved_volumes_round_trip() {
+    let mut c: Configuration = toml::from_str("gpu_enabled = true").unwrap();
+    let id = Uuid::new_v4();
+    let item = crate::VolumeRef {
+        uuid: id,
+        path: std::env::temp_dir().join("volume.zdrive"),
+    };
+    assert_eq!(c.threads(id), 0);
+    c.compression_threads = 6;
+    c.thread_overrides.insert(id, 0);
+    c.volumes.push(item.clone());
+    let mut c: Configuration = toml::from_str(&toml::to_string(&c).unwrap()).unwrap();
+    c.validate().unwrap();
+    assert_eq!(c.threads(id), 0);
+    assert_eq!(c.threads(Uuid::new_v4()), 6);
+    c.thread_overrides.insert(id, 33);
+    assert!(c.validate().is_err());
+    c.remove_volume(&item);
+    assert_eq!(c.threads(id), 6);
+    assert!(c.volumes.is_empty());
+    c.compression_threads = 33;
+    assert!(c.validate().is_err());
 }

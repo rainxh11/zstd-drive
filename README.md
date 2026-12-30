@@ -68,6 +68,8 @@ For a manual update, install to a fresh folder and reopen your existing containe
 4. Open **Volumes** to compare logical usage with **Allocated on host** and see the last hour of reads and writes. Right-click the tray icon for current speeds. Scroll or move to the right edge to reveal the scrollbar.
 5. Close files and choose **Unmount** when finished. Use **Open container** to mount the same file later.
 
+Under **Volumes**, choose a saved file to switch to it. The badge shows its verified drive letter or current status, and the size is its logical quota. Opening a volume adds it to the list. Enable **Auto-mount** to mount it at startup.
+
 **Window controls.** Minimize sends the window to the taskbar. Click the middle button to maximize or restore. **X** and **Alt+F4** hide the window in the tray, even when no drives are mounted. Click the tray icon to reopen the window. To quit, right-click the tray icon and choose **Exit ZstdDrive**.
 
 | Create a volume | Manage startup and GPU settings |
@@ -78,6 +80,18 @@ For a manual update, install to a fresh folder and reopen your existing containe
 
 **Space.** Compare **Available to write** with free space on the disk holding the `.zdrive` file. Windows shows the smaller of unused quota and the estimated space for uncompressed data after reserves. A large, empty volume can still show a red bar when the backing disk has much less space than the quota. Free space on that disk to increase the write budget. See [storage layout and reclamation](STORAGE.md).
 
+## Compression threads
+
+Set **Settings → Compression threads** to **Auto** or choose 1–32 threads. Auto uses the logical processors available to each host, capped at 32. On a volume page, choose **Global** to follow Settings, **Auto** to detect the thread count independently, or a fixed number. Changes apply to new writes on mounted drives without converting the container.
+
+Large writes compress independent chunks in parallel. A single chunk still uses one thread. If you run several drives at once, try a smaller limit on each one. Open **Benchmark** to compare thread counts on your backing drive.
+
+## If a mount crashes
+
+A red tray badge indicates a failure. When a supervised host exits unexpectedly, the desktop retries up to five times using the same volume UUID and drive letter. It checks that the letter is free before starting a replacement. After 30 seconds of healthy operation the retry count resets. Reopen any interrupted files and verify recent writes. Unsaved application data may be lost.
+
+After the fifth failed retry, the desktop shows the last host output and paths to both logs. Use **Copy details** to save the report before pressing **OK** to exit. Other healthy hosts continue running. Reopen the same desktop package to reconnect.
+
 ## Remove a volume
 
 Unmount the drive, open **Volumes** and choose **Delete volume…**. Check the full path in the confirmation dialog.
@@ -85,7 +99,7 @@ Unmount the drive, open **Volumes** and choose **Delete volume…**. Check the f
 - **Remove from list** clears the saved entry and its settings. Keep the file and reopen it later with **Open container**.
 - **Delete permanently** also deletes the container and all files inside it. This skips the Recycle Bin.
 
-If a saved auto-mount or shrink schedule points to a file that is absent at launch, the volume appears as **Missing**. Its only action is **Remove from list…**. If you moved the file, remove the old entry and open it at its new location.
+If a saved volume, auto-mount or shrink schedule points to a file that is absent at launch, the volume appears as **Missing**. Its only action is **Remove from list…**. If you moved the file, remove the old entry and open it at its new location.
 
 ## Reclaim space
 
@@ -119,6 +133,8 @@ Two CPU workers finished about **1.88×** as much data per second as the fastest
 
 Choose **Benchmark**, select the host drive where you plan to store your container and run the comparison. Each test uses its own temporary `.zdrive`. Check the physical disk number because two drive letters can share one SSD.
 
+The **CPU compression** table compares 1, 2, 4, 6, 8 and 12 threads. Each row uses level 3 and 64 KiB chunks, one warm-up, then five timed 16 MiB writes. **Encode** measures parallel frame preparation and compression. **Write** includes storage and flush. I verify each pass outside the timer. Choose the setting with the best sustained write rate for your workload.
+
 **GPU decompression** is off by default. Set it globally in **Settings**, then inherit or override it on each volume. In this release you can compare GPU results against CPU output on eligible reads. The CPU still supplies all mounted reads. No GPU path met both speed and latency requirements in my tests.
 
 [Per-drive measurements](results/gpu-drives.csv) · [GPU methodology](GPU.md) · [Filesystem tests](RESULTS.md)
@@ -140,6 +156,8 @@ if ($LASTEXITCODE) { throw 'Creation failed' }
 .\zdrive.exe mount $volume --drive Z:
 ~~~
 
+Use `--threads 6` on either mount command for six compression threads. Omit it or use `--threads 0` for automatic selection. Check `compression_threads` in the JSON stats for the effective limit.
+
 Leave the mount running in the foreground. In a second PowerShell window, check the mapping and compare the UUID with the one from creation before writing to the drive. Close open files before unmounting.
 
 ~~~powershell
@@ -157,7 +175,7 @@ $closed.uuid
 .\zdrive.exe shrink $volume --uuid $closed.uuid
 ~~~
 
-List available drives and compare decoders on the host disk.
+List available drives and compare compression threads and decoders on the host disk.
 
 ~~~powershell
 .\zdrive.exe drives

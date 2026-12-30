@@ -36,6 +36,7 @@ fn help() {
 Mount an existing container in the foreground. Choose an unused letter
 such as Z, Z:, or Z:\. A letter alone starts a read-only WinFsp test.
 Press Enter to end the test.
+Add --threads N to a mount command for compression (0 = automatic, 1-32 = fixed).
 
 Use zdrive.exe for create, stats, unmount and other volume commands.
 Open ZstdDrive.exe for the desktop app.",
@@ -121,6 +122,13 @@ fn main() -> anyhow::Result<()> {
                     .ok_or_else(|| anyhow::anyhow!("missing value"))
             };
             match flag.to_str() {
+                Some("--threads") => {
+                    options.threads = value()?.parse()?;
+                    anyhow::ensure!(
+                        options.threads <= zd_core::MAX_THREADS,
+                        "expected --threads 0 through 32"
+                    );
+                }
                 Some("--gpu") => gpu = value()?,
                 Some("--raw") => raw = true,
                 Some("--adaptive") => options.adaptive = true,

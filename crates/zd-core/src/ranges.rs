@@ -119,23 +119,27 @@ fn apply_write(
         .filter(|&u| u <= v.quota)
         .ok_or(Full)?;
     let size = v.chunk as u64;
-    let mut indices = offset / size..=(end - 1) / size;
-    while let Some(i) = indices.next() {
+    let mut i = offset / size;
+    while i * size < end {
         let start = i * size;
         let lo = offset.max(start);
         let hi = end.min(start + size);
         let src = &data[(lo - offset) as usize..(hi - offset) as usize];
         if !raw && src.len() == v.chunk && end - hi >= size {
             h.hit(Point::BeforeChunk)?;
-            let rx = policy.start_encode(c, v, (id, i), src)?;
-            let j = indices.next().ok_or(Invalid)?;
-            let pos = (hi - offset) as usize;
-            let second = policy.encode(c, v, (id, j), &data[pos..pos + v.chunk], false);
-            batch.write(id, i, policy.finish_encode(rx)?);
-            h.hit(Point::AfterChunk)?;
-            h.hit(Point::BeforeChunk)?;
-            batch.write(id, j, second?);
-            h.hit(Point::AfterChunk)?;
+            // Limit each window to 64 frames and 8 MiB, even for large direct writes.
+            let count = ((end - start) / size).min(64).min((8 << 20) / size) as usize;
+            let pos = (start - offset) as usize;
+            let frames = policy.encode_full(c, v, id, i, &data[pos..pos + count * v.chunk])?;
+            for (n, frame) in frames.into_iter().enumerate() {
+                if n != 0 {
+                    h.hit(Point::BeforeChunk)?;
+                }
+                batch.write(id, i, frame);
+                h.hit(Point::AfterChunk)?;
+                i += 1;
+            }
+            continue;
         } else if src.len() == v.chunk {
             save(c, policy, batch, v, h, id, i, src, raw)?
         } else {
@@ -143,6 +147,7 @@ fn apply_write(
             b[(lo - start) as usize..(hi - start) as usize].copy_from_slice(src);
             save(c, policy, batch, v, h, id, i, &b, raw)?;
         }
+        i += 1;
     }
     eof(batch, h, n, new, t)?;
     Ok((len, usage))

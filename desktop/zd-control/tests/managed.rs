@@ -72,6 +72,7 @@ fn managed() {
     assert!(delete_container(&cli, &target).is_err());
     assert!(path.is_file());
     let mut config = Configuration {
+        compression_threads: 4,
         gpu_enabled: true,
         ..Default::default()
     };
@@ -80,15 +81,16 @@ fn managed() {
         s.session
             .as_ref()
             .and_then(|s| s.stats.as_ref())
-            .is_some_and(|v| v.gpu.requested == "auto")
+            .is_some_and(|v| v.gpu.requested == "auto" && v.compression_threads == 4)
     });
+    config.thread_overrides.insert(first, 6);
     config.gpu_overrides.insert(first, false);
     c.send(s.generation, Request::Decoder(config));
     let s = wait(&c, |s| {
         s.session
             .as_ref()
             .and_then(|s| s.stats.as_ref())
-            .is_some_and(|v| v.gpu.requested == "off")
+            .is_some_and(|v| v.gpu.requested == "off" && v.compression_threads == 6)
     });
     let session = s.session.unwrap();
     assert_eq!(session.id.uuid, first);

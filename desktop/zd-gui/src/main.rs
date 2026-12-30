@@ -75,6 +75,8 @@ mod desktop {
         Chunk,
         Unit,
         Period,
+        Threads,
+        VolumeThreads,
     }
     #[derive(Debug, Clone, Copy, PartialEq, Eq)]
     pub enum Decision {
@@ -90,6 +92,8 @@ mod desktop {
         Nav(Page),
         Confirm,
         DeleteFile,
+        FatalOk,
+        CopyError,
         Cancel,
         Create,
         Browse,
@@ -128,13 +132,14 @@ mod desktop {
         pub bench: offline::Bench,
         pub others: Vec<Slot>,
         pub slot_epoch: u64,
-        pub anchors: [ScrollHandle; 5],
+        pub anchors: [ScrollHandle; 7],
         pub path_width: usize,
         exit_after_save: bool,
         pub state: Snapshot,
         pub t: Theme,
         pub page: Page,
         pub modal: Option<Decision>,
+        pub fatal: Option<String>,
         pub selector: Option<(Select, usize)>,
         pub path: Entity<TextInput>,
         pub quota: Entity<TextInput>,
@@ -149,6 +154,7 @@ mod desktop {
         pub focus: FocusHandle,
         pub cancel_focus: FocusHandle,
         pub scroll: ScrollArea,
+        pub nav_scroll: ScrollArea,
         pub select_scroll: ScrollArea,
         pub dialog_scroll: ScrollArea,
         pub validation: Option<String>,
@@ -257,7 +263,7 @@ mod desktop {
             let letter = state.letter.clone();
             let t = Theme::new(state.prefs);
             w.set_background_appearance(t.background());
-            tray.update(&state.tooltip(), false);
+            tray.update(&state.tooltip(), false, state.failing());
             let quota = cx.new(|cx| {
                 let mut input = TextInput::new("2", "Quota value", cx);
                 input.numeric_max = Some(offline::QuotaUnit::MAX);
@@ -281,6 +287,7 @@ mod desktop {
                 page: Page::Volumes,
                 bench: Default::default(),
                 modal: None,
+                fatal: None,
                 selector: None,
                 settings,
                 others,
@@ -301,6 +308,7 @@ mod desktop {
                 focus,
                 cancel_focus: cx.focus_handle(),
                 scroll: ScrollArea::default(),
+                nav_scroll: ScrollArea::default(),
                 select_scroll: ScrollArea::default(),
                 dialog_scroll: ScrollArea::default(),
                 validation: None,
@@ -318,6 +326,9 @@ mod desktop {
             }
         }
         fn close(&mut self, w: &mut Window, cx: &mut Context<Self>) {
+            if self.fatal.is_some() {
+                return;
+            }
             if self.modal.is_some() || self.selector.is_some() {
                 self.dispatch(Do::Cancel, w, cx);
             }
@@ -361,7 +372,22 @@ mod desktop {
                     first.tooltip().trim_start_matches("ZstdDrive · ")
                 )
             };
-            self.tray.update(&title, style);
+            let failing = std::iter::once(&self.state)
+                .chain(self.others.iter().map(|s| &s.state))
+                .find(|s| s.failing());
+            let title = match failing {
+                Some(s) if s.retry.is_some() => format!(
+                    "ZstdDrive · Retrying zd-windows.exe ({}/5) · {}",
+                    s.retry.unwrap(),
+                    s.letter
+                ),
+                Some(_) => format!(
+                    "ZstdDrive · Error · {}",
+                    title.trim_start_matches("ZstdDrive · ")
+                ),
+                None => title,
+            };
+            self.tray.update(&title, style, failing.is_some());
         }
         fn switch(&mut self, i: usize, w: &mut Window, cx: &mut Context<Self>) {
             if self.waiting
@@ -396,6 +422,8 @@ mod desktop {
         pub(crate) fn configure(&mut self, next: Configuration) {
             let old = &self.settings.value;
             let broadcast = old.shrink != next.shrink
+                || old.compression_threads != next.compression_threads
+                || old.thread_overrides != next.thread_overrides
                 || old.gpu_enabled != next.gpu_enabled
                 || old.gpu_overrides != next.gpu_overrides;
             if let Err(e) = self.settings.save(next) {
@@ -454,6 +482,15 @@ mod desktop {
         }
         fn tick(&mut self, w: &mut Window, cx: &mut Context<Self>) {
             let events = native::events();
+            if self.fatal.is_some() {
+                if events & (native::SHOW | native::MENU) != 0 || self.instance.requested() {
+                    self.restore(w);
+                }
+                if events & (native::STYLE | native::RESTART) != 0 {
+                    self.update_tray(true);
+                }
+                return;
+            }
             if self.bench.poll() {
                 cx.notify();
             }
@@ -544,6 +581,20 @@ mod desktop {
                         && self.state.selected.as_ref().map(|v| &v.info.uuid)
                             != next.selected.as_ref().map(|v| &v.info.uuid)
                     {
+                        if let Some(v) = next.removal_target() {
+                            let mut config = self.settings.value.clone();
+                            if !config.volumes.contains(&v) {
+                                config.volumes.retain(|entry| {
+                                    entry.uuid != v.uuid
+                                        && !entry
+                                            .path
+                                            .as_os_str()
+                                            .eq_ignore_ascii_case(v.path.as_os_str())
+                                });
+                                config.volumes.push(v);
+                                self.configure(config);
+                            }
+                        }
                         self.page = Page::Volumes;
                         self.validation = None;
                         self.scroll.handle.set_offset(Point::default());
@@ -567,6 +618,22 @@ mod desktop {
                     w.set_background_appearance(self.t.background())
                 }
                 self.update_tray(style);
+                if let Some(text) = std::iter::once(&self.state)
+                    .chain(self.others.iter().map(|s| &s.state))
+                    .find_map(|s| s.fatal.clone())
+                {
+                    self.fatal = Some(text);
+                    self.modal = None;
+                    self.selector = None;
+                    self.dialog_scroll.handle.set_offset(Point::default());
+                    if let Some(menu) = self.popup.take() {
+                        let _ = menu.update(cx, |m, w, _| m.dismiss(w));
+                    }
+                    self.restore(w);
+                    w.focus(&self.focus, cx);
+                    cx.notify();
+                    return;
+                }
                 if !self.tray.online && self.hidden {
                     self.restore(w)
                 }
@@ -640,8 +707,25 @@ mod desktop {
             self.validation = None;
             w.focus(&self.focus, cx);
         }
+        fn thread_volume(&self) -> Option<uuid::Uuid> {
+            if self.page == Page::Volumes
+                && let Some(v) = &self.state.selected
+            {
+                return Some(v.info.uuid);
+            }
+            self.state.session.as_ref().map(|s| s.id.uuid)
+        }
         pub fn choices(&self, kind: Select) -> Vec<String> {
             match kind {
+                Select::Threads | Select::VolumeThreads => {
+                    let mut v = vec![];
+                    if kind == Select::VolumeThreads {
+                        v.push("Global".to_string());
+                    }
+                    v.push("Auto".into());
+                    v.extend((1..=32).map(|n| n.to_string()));
+                    v
+                }
                 Select::Period => crate::schedule::Period::labels(),
                 Select::Unit => offline::QuotaUnit::ALL
                     .map(|unit| format!("{unit:?}"))
@@ -656,6 +740,17 @@ mod desktop {
         }
         pub fn current(&self, kind: Select) -> String {
             match kind {
+                Select::Threads | Select::VolumeThreads => {
+                    let config = &self.settings.value;
+                    let idx = if kind == Select::Threads {
+                        config.compression_threads as usize
+                    } else {
+                        self.thread_volume()
+                            .and_then(|id| config.thread_overrides.get(&id))
+                            .map_or(0, |n| *n as usize + 1)
+                    };
+                    self.choices(kind)[idx].clone()
+                }
                 Select::Period => self.interval.unit.label().to_owned(),
                 Select::Unit => format!("{:?}", self.unit),
                 Select::Level => self.level.to_string(),
@@ -696,7 +791,7 @@ mod desktop {
                             Ok(Ok(Some(paths))) if !paths.is_empty() => {
                                 let path = paths[0].clone();
                                 if open {
-                                    s.send_request(Request::Inspect(path))
+                                    s.open_volume(Request::Inspect(path), w, cx)
                                 } else if export {
                                     s.send_request(Request::Export(
                                         path.join(format!(
@@ -724,6 +819,57 @@ mod desktop {
             })
             .detach();
         }
+        // Keep each open volume in its own controller so switching volumes never
+        // replaces a selection or redirects a live host's session journal.
+        fn open_volume(&mut self, request: Request, w: &mut Window, cx: &mut Context<Self>) {
+            if self.waiting || self.picking || self.state.operation.is_some() {
+                return;
+            }
+            if let Request::Inspect(path) = &request {
+                let same = |s: &Snapshot| {
+                    s.volume_path()
+                        .is_some_and(|p| p.as_os_str().eq_ignore_ascii_case(path.as_os_str()))
+                };
+                if let Some(i) = self.others.iter().position(|s| same(&s.state)) {
+                    self.switch(i, w, cx);
+                }
+                if same(&self.state) {
+                    if self.state.session.is_some() {
+                        self.goto(Page::Active, w, cx);
+                    } else {
+                        self.send_request(request);
+                    }
+                    return;
+                }
+            }
+            if self.state.volume_path().is_some() || self.state.blocked {
+                let free = self.others.iter().position(|s| {
+                    s.ready()
+                        && s.state.volume_path().is_none()
+                        && !s.state.blocked
+                        && s.state.error.is_none()
+                });
+                let i = if let Some(i) = free {
+                    i
+                } else {
+                    match Slot::empty(&self.settings.value) {
+                        Ok(slot) => {
+                            self.others.push(slot);
+                            self.others.len() - 1
+                        }
+                        Err(e) => {
+                            self.validation = Some(e.to_string());
+                            return;
+                        }
+                    }
+                };
+                let page = self.page;
+                self.switch(i, w, cx);
+                self.page = page;
+            }
+            self.send_request(request);
+        }
+
         fn submit(&mut self, w: &mut Window, cx: &mut Context<Self>) {
             let path = PathBuf::from(self.path.read(cx).content.as_ref());
             if !path.is_absolute()
@@ -735,15 +881,22 @@ mod desktop {
                 w.focus(&self.path.focus_handle(cx), cx);
                 return;
             }
-            self.send_request(Request::Create(offline::Create {
-                path,
-                quota: self.unit.bytes(self.quota_value(cx)),
-                chunk_kib: self.chunk,
-                level: self.level,
-            }));
+            self.open_volume(
+                Request::Create(offline::Create {
+                    path,
+                    quota: self.unit.bytes(self.quota_value(cx)),
+                    chunk_kib: self.chunk,
+                    level: self.level,
+                }),
+                w,
+                cx,
+            );
         }
         pub fn dispatch(&mut self, d: Do, w: &mut Window, cx: &mut Context<Self>) {
             use Do::*;
+            if self.fatal.is_some() && !matches!(d, FatalOk | CopyError) {
+                return;
+            }
             if let Run(a) = d
                 && self.state.reason(a).is_some()
             {
@@ -751,6 +904,16 @@ mod desktop {
             }
             self.validation = None;
             match d {
+                FatalOk => {
+                    if self.fatal.is_some() {
+                        cx.quit();
+                    }
+                }
+                CopyError => {
+                    if let Some(text) = &self.fatal {
+                        cx.write_to_clipboard(ClipboardItem::new_string(text.clone()));
+                    }
+                }
                 Run(Action::Show | Action::Progress) => self.goto(
                     if self.state.session.is_some() {
                         Page::Active
@@ -969,6 +1132,19 @@ mod desktop {
                 Accept(i) => {
                     if let Some((kind, _)) = self.selector.take() {
                         match kind {
+                            Select::Threads | Select::VolumeThreads => {
+                                let mut next = self.settings.value.clone();
+                                if kind == Select::Threads {
+                                    next.compression_threads = i as u8;
+                                } else if let Some(id) = self.thread_volume() {
+                                    if i == 0 {
+                                        next.thread_overrides.remove(&id);
+                                    } else {
+                                        next.thread_overrides.insert(id, (i - 1) as u8);
+                                    }
+                                }
+                                self.configure(next);
+                            }
                             Select::Period => self.set_period(i, w, cx),
                             Select::Unit => self.unit = offline::QuotaUnit::ALL[i],
                             Select::Level => self.level = i as u8 + 1,
@@ -983,6 +1159,15 @@ mod desktop {
         }
         pub fn key(&mut self, e: &KeyDownEvent, w: &mut Window, cx: &mut Context<Self>) {
             let k = e.keystroke.key.as_str();
+            if self.fatal.is_some() {
+                if k == "tab" {
+                    w.focus_next(cx);
+                }
+                if k == "enter" && !e.is_held && self.focus.is_focused(w) {
+                    self.dispatch(Do::FatalOk, w, cx);
+                }
+                return;
+            }
             if k == "escape" && (self.modal.is_some() || self.selector.is_some()) {
                 self.dispatch(Do::Cancel, w, cx);
                 return;

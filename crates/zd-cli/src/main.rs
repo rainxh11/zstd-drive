@@ -42,6 +42,9 @@ enum Cmd {
         raw: bool,
         #[arg(long,default_value="off",value_parser=["off","shadow","auto"])]
         gpu: String,
+        /// Compression threads per volume (0 = automatic, 1–32 = fixed).
+        #[arg(long, default_value_t = 0, value_parser=clap::value_parser!(u8).range(0..=32))]
+        threads: u8,
         #[arg(long)]
         adaptive: bool,
         #[arg(long, allow_hyphen_values = true)]
@@ -91,7 +94,7 @@ enum Cmd {
         destination: PathBuf,
     },
     Features,
-    /// Verify CPU and optional GPU decoders on a disposable sparse volume.
+    /// Compare multicore compression and verify CPU and optional GPU decoders on a disposable sparse volume.
     Benchmark {
         #[arg(long)]
         drive: String,
@@ -222,6 +225,7 @@ fn online(cmd: Cmd) -> Result<()> {
             drive,
             raw,
             gpu,
+            threads,
             adaptive,
             fixed_level,
             scratch_root,
@@ -234,6 +238,7 @@ fn online(cmd: Cmd) -> Result<()> {
                 std::env::current_exe()?.with_file_name("zd-windows.exe"),
             );
             process.arg("mount").arg(path).arg(drive);
+            process.args(["--threads", &threads.to_string()]);
             process.args(["--gpu", &gpu, "--maintenance", &maintenance.to_string()]);
             if let Some(level) = fixed_level {
                 process.args(["--fixed-level", &level.to_string()]);

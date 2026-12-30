@@ -6,7 +6,6 @@ use std::{
     fs::{self, File},
     io::Write,
     path::{Path, PathBuf},
-    process::Stdio,
     sync::{
         Arc,
         atomic::{AtomicBool, Ordering::Relaxed},
@@ -100,7 +99,7 @@ impl Controller {
         let refresh = Arc::new(AtomicBool::new(false));
         let worker = Worker {
             config: Default::default(),
-            apply_decoder: false,
+            apply_settings: true,
             dir,
             host,
             cli,
@@ -120,7 +119,11 @@ impl Controller {
             operation: 0,
             exit_after_shrink: false,
             pending_shrink: None,
-            diagnostic: None,
+            retry_at: None,
+            attempts: 0,
+            healthy_since: None,
+            stopping: false,
+            last_output: String::new(),
         };
         std::thread::Builder::new()
             .name("zdrive-control".into())
@@ -169,7 +172,7 @@ fn suggest() -> String {
 
 struct Worker {
     config: crate::Configuration,
-    apply_decoder: bool,
+    apply_settings: bool,
     dir: PathBuf,
     host: PathBuf,
     cli: PathBuf,
@@ -189,7 +192,11 @@ struct Worker {
     operation: u64,
     exit_after_shrink: bool,
     pending_shrink: Option<(PathBuf, Uuid, bool)>,
-    diagnostic: Option<PathBuf>,
+    retry_at: Option<Instant>,
+    attempts: u8,
+    healthy_since: Option<Instant>,
+    stopping: bool,
+    last_output: String,
 }
 impl Worker {
     fn missing_after_exit(id: &Record) -> bool {
@@ -271,6 +278,7 @@ impl Worker {
             }
             if self.state.session.is_some()
                 && !self.state.blocked
+                && self.state.fatal.is_none()
                 && let Err(e) = self.tick()
             {
                 if let Some(s) = &mut self.state.session {
@@ -339,8 +347,10 @@ impl Worker {
             Request::Decoder(config) => {
                 if self.config.gpu_enabled != config.gpu_enabled
                     || self.config.gpu_overrides != config.gpu_overrides
+                    || self.config.compression_threads != config.compression_threads
+                    || self.config.thread_overrides != config.thread_overrides
                 {
-                    self.apply_decoder = true;
+                    self.apply_settings = true;
                     self.next = Instant::now();
                 }
                 self.config = config;
@@ -369,6 +379,8 @@ impl Worker {
                 return Ok(());
             }
             Request::EndSession => {
+                self.stopping = true;
+                self.retry_at = None;
                 if self.state.session.as_ref().is_some_and(Session::verified) {
                     return self.control(true, false);
                 }
@@ -577,7 +589,7 @@ impl Worker {
                     let volume = inspect(&cli, &path)?;
                     ensure!(
                         volume.info.uuid == uuid,
-                        "Scheduled volume has changed. Inspect it again."
+                        "Saved volume has changed. Inspect it again."
                     );
                     Ok(Outcome::Selected(volume))
                 }
@@ -639,38 +651,57 @@ impl Worker {
             exe: self.host.clone(),
             process: None,
         };
-        let mut cmd = native(&self.host)?;
-        ensure!(
-            !self.record.try_exists()?,
-            "Unresolved controller record. Restart the desktop."
-        );
-        let log = self.dir.join(format!("host-{}.log", id.mount_id));
-        cmd.arg("mount-managed")
-            .arg(&id.path)
-            .arg(&id.drive)
-            .arg("--expect-uuid")
-            .arg(id.uuid.to_string())
-            .arg("--mount-id")
-            .arg(id.mount_id.to_string())
-            .args(["--gpu", self.config.decoder(id.uuid)])
-            .stdout(Stdio::null())
-            .stderr(File::create_new(&log)?);
-        save(&self.dir, &self.record, &id)?;
-        let child = match cmd.spawn() {
-            Ok(c) => c,
-            Err(e) => {
-                fs::remove_file(&self.record)?;
-                return Err(e.into());
-            }
-        };
-        self.diagnostic = Some(log);
-        let mut s = Session::new(id, Some(v.info.clone()));
-        self.process = os::Process::child(child).ok();
-        s.id.process = self.process.as_ref().map(|p| (p.pid, p.created));
-        self.state.session = Some(s);
+        let info = v.info.clone();
+        self.attempts = 0;
+        self.stopping = false;
+        self.last_output.clear();
         self.state.selected = None;
         self.state.report = None;
         self.state.manifest = None;
+        self.launch(Session::new(id, Some(info)))
+    }
+
+    fn launch(&mut self, mut session: Session) -> Result<()> {
+        let id = &session.id;
+        let result = (|| -> Result<_> {
+            os::free_drive(&id.drive)?;
+            os::backing(&id.path, false)?;
+            let mut cmd = native(&self.host)?;
+            ensure!(
+                !self.record.try_exists()?,
+                "Unresolved controller record. Restart the desktop."
+            );
+            let (out, err) = self.logs(id.mount_id);
+            cmd.arg("mount-managed")
+                .arg(&id.path)
+                .arg(&id.drive)
+                .arg("--expect-uuid")
+                .arg(id.uuid.to_string())
+                .arg("--mount-id")
+                .arg(id.mount_id.to_string())
+                .args(["--gpu", self.config.decoder(id.uuid)])
+                .args(["--threads", &self.config.threads(id.uuid).to_string()])
+                .stdout(File::create_new(out)?)
+                .stderr(File::create_new(err)?);
+            save(&self.dir, &self.record, id)?;
+            match cmd.spawn() {
+                Ok(child) => Ok(child),
+                Err(e) => {
+                    fs::remove_file(&self.record)?;
+                    Err(e.into())
+                }
+            }
+        })();
+        let child = match result {
+            Ok(child) => child,
+            Err(err) => {
+                self.retry(session, format!("Could not start zd-windows.exe. {err:#}"));
+                return Ok(());
+            }
+        };
+        self.process = os::Process::child(child).ok();
+        session.id.process = self.process.as_ref().map(|p| (p.pid, p.created));
+        self.state.session = Some(session);
         self.phase_since = Instant::now();
         self.next = self.phase_since;
         self.backoff = 100;
@@ -680,6 +711,73 @@ impl Worker {
             &self.state.session.as_ref().unwrap().id,
         )
         .context("Host started. Pending identity retained on disk.")
+    }
+
+    fn logs(&self, id: Uuid) -> (PathBuf, PathBuf) {
+        (
+            self.dir.join(format!("host-{id}.stdout.log")),
+            self.dir.join(format!("host-{id}.log")),
+        )
+    }
+
+    fn output(&self, id: Uuid) -> String {
+        use std::io::{Read, Seek, SeekFrom};
+        fn tail(path: &Path) -> std::io::Result<String> {
+            let mut file = File::open(path)?;
+            let start = file.metadata()?.len().saturating_sub(8192);
+            file.seek(SeekFrom::Start(start))?;
+            let mut bytes = Vec::new();
+            file.take(8192).read_to_end(&mut bytes)?;
+            let text = String::from_utf8_lossy(&bytes).replace('\0', "�");
+            Ok(if text.is_empty() {
+                "(empty)".into()
+            } else if start > 0 {
+                format!("…{text}")
+            } else {
+                text
+            })
+        }
+        let (out, err) = self.logs(id);
+        let read = |p: &Path| tail(p).unwrap_or_else(|e| format!("Unavailable ({e})"));
+        format!(
+            "stdout\n{}\n\nstderr\n{}\n\nLogs\n{}\n{}",
+            read(&out),
+            read(&err),
+            out.display(),
+            err.display()
+        )
+    }
+
+    fn retry(&mut self, mut s: Session, reason: String) {
+        const LIMIT: u8 = 5;
+        self.healthy_since = None;
+        if self.attempts >= LIMIT {
+            let output = if self.last_output.is_empty() {
+                "stdout\n(no output)\n\nstderr\n(no output)"
+            } else {
+                &self.last_output
+            };
+            self.state.fatal = Some(format!(
+                "{} · {}\n{reason}\n\n{output}",
+                s.id.path.display(),
+                s.id.drive
+            ));
+            self.state.retry = None;
+            self.state.session = None;
+            return;
+        }
+        self.attempts += 1;
+        self.state.retry = Some(self.attempts);
+        s.id.process = None;
+        s.id.mount_id = Uuid::new_v4();
+        let mut pending = Session::new(s.id, s.info);
+        pending.reason = Some(format!(
+            "{reason} Retrying zd-windows.exe · {}/{LIMIT}",
+            self.attempts
+        ));
+        self.state.session = Some(pending);
+        self.retry_at =
+            Some(Instant::now() + Duration::from_millis(500 * u64::from(self.attempts)));
     }
 
     fn sample(&mut self) -> Result<()> {
@@ -713,7 +811,7 @@ impl Worker {
             save(&self.dir, &self.record, &s.id)?;
         }
         self.mapping = Some(mapping);
-        if self.apply_decoder {
+        if self.apply_settings {
             let mode = self.config.decoder(s.id.uuid);
             if stats.gpu.requested != mode && !stats.gpu.requested.is_empty() {
                 let message = format!("gpu-managed {} {} {mode}", s.id.uuid, s.id.mount_id);
@@ -725,9 +823,33 @@ impl Worker {
                     "Decoder change rejected. Remount to apply."
                 );
             }
-            self.apply_decoder = false;
+            if stats.compression_threads != 0 {
+                let n = self.config.threads(s.id.uuid);
+                let message = format!("threads-managed {} {} {n}", s.id.uuid, s.id.mount_id);
+                let host = self.process.as_ref().context("Missing process")?;
+                let reply =
+                    os::Client::connect(&s.id.drive)?.exchange(host, &message, &self.cancel)?;
+                ensure!(
+                    reply == "updated",
+                    "Compression setting rejected. Remount to apply."
+                );
+            }
+            self.apply_settings = false;
         }
         s.sample(stats, SystemTime::now());
+        if s.verified() {
+            self.stopping = false;
+        }
+        self.state.retry = None;
+        // A host that starts successfully and immediately crashes still counts.
+        if self
+            .healthy_since
+            .get_or_insert_with(Instant::now)
+            .elapsed()
+            >= Duration::from_secs(30)
+        {
+            self.attempts = 0;
+        }
         Ok(())
     }
 
@@ -740,6 +862,7 @@ impl Worker {
         }
         let p = self.process.as_ref().context("Missing process")?;
         if stop {
+            self.stopping = true;
             ensure!(s.stopping(exit), "Stop already in progress");
             self.publish();
             let s = self.state.session.as_mut().unwrap();
@@ -754,6 +877,7 @@ impl Worker {
                 Ok(reply) => s.reply(&reply),
                 Err(e) => s.fail(format!("Stop unconfirmed. {e:#} Refresh status.")),
             }
+            self.stopping = s.phase != Phase::Busy;
             self.phase_since = Instant::now();
         } else {
             ensure!(s.can_open(), "Storage error. Inspect details and unmount.");
@@ -770,6 +894,15 @@ impl Worker {
         Ok(())
     }
     fn tick(&mut self) -> Result<()> {
+        if let Some(deadline) = self.retry_at {
+            if Instant::now() >= deadline {
+                self.retry_at = None;
+                let session = self.state.session.take().context("Missing retry target")?;
+                self.launch(session)?;
+                self.publish();
+            }
+            return Ok(());
+        }
         if let Some(p) = &self.process
             && let Some(code) = p.exit()?
         {
@@ -791,6 +924,7 @@ impl Worker {
         }
         self.next = Instant::now() + Duration::from_secs(if self.visible { 1 } else { 3 });
         if let Err(e) = self.sample() {
+            self.healthy_since = None;
             if matches!(phase, Phase::Starting | Phase::Waiting) {
                 if elapsed >= Duration::from_secs(15) {
                     let s = self.state.session.as_mut().unwrap();
@@ -830,22 +964,26 @@ impl Worker {
                 )
             }
             Closure::Failed => {
-                let text = self
-                    .diagnostic
-                    .take()
-                    .and_then(|p| File::open(p).ok())
-                    .and_then(|file| {
-                        use std::io::Read;
-                        let mut text = String::new();
-                        file.take(4096).read_to_string(&mut text).ok()?;
-                        Some(text)
-                    })
-                    .unwrap_or_default();
+                self.last_output = self.output(s.id.mount_id);
+                let reason = format!("zd-windows.exe exited unexpectedly (code {code}).");
+                if !self.stopping {
+                    if let Err(err) = fs::remove_file(&self.record) {
+                        self.state.blocked = true;
+                        self.state.error =
+                            Some(format!("{reason} Could not retire session record. {err}"));
+                        return Ok(());
+                    }
+                    self.retry(s, reason);
+                    return Ok(());
+                }
                 self.state.error = Some(format!(
-                    "Host exited ({code}). Clean shutdown unverified. Check ownership, format and drive availability. Preserve the directory and verify a copy. {text}"
+                    "{reason} Clean shutdown unverified. Check a copy before reuse. {}",
+                    self.last_output
                 ));
             }
         }
+        self.state.retry = None;
+        self.healthy_since = None;
         let now = SystemTime::now()
             .duration_since(UNIX_EPOCH)
             .unwrap_or_default()

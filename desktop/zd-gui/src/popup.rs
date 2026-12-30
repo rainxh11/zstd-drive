@@ -24,20 +24,27 @@ pub struct Popup {
     scroll: crate::scroll::ScrollArea,
     send: Option<Sender<Choice>>,
 }
+fn header(s: &Snapshot, t: Theme) -> f32 {
+    let rates = s.session.as_ref().is_some_and(|v| v.verified());
+    TRAY_HEADER.max(16. + (38. + if rates { 18. } else { 0. }) * t.scale)
+}
+fn row_height(t: Theme) -> f32 {
+    TRAY_ROW.max(20. * t.scale + 8.)
+}
 pub fn height(s: &Snapshot, t: Theme) -> f32 {
     let rows = s.menu();
-    let hint = if rows.iter().any(|r| r.disabled.is_some()) {
-        44.
-    } else {
-        0.
-    };
-    ((TRAY_HEADER
-        + 18.
-        + rows.len() as f32 * TRAY_ROW
-        + 26.
-        + hint
-        + if s.session.is_some() { 42. } else { 0. })
-        * t.scale)
+    let hint = rows.iter().find_map(|r| r.disabled).map_or(0., |text| {
+        let lines =
+            (text.chars().count() as f32 * 6.6 * t.scale / (TRAY_WIDTH - 2. * TRAY_INSET)).ceil();
+        lines * 18. * t.scale
+    });
+    let dividers = rows.iter().filter(|r| r.divider).count() as f32;
+    (header(s, t)
+        + 2. * (TRAY_INSET + 1.)
+        + rows.len() as f32 * row_height(t)
+        + 13. * dividers
+        + hint)
+        .ceil()
         .min(TRAY_MAXHEIGHT)
 }
 pub fn open(
@@ -190,6 +197,12 @@ impl Popup {
     }
     fn summary(&self) -> (String, String) {
         let s = &self.snap;
+        if let Some(n) = s.retry {
+            return (
+                "Restarting zd-windows.exe".into(),
+                format!("{} · Retry {n} of 5", s.letter),
+            );
+        }
         if let Some(session) = &s.session {
             let name = crate::filename(&session.id.path);
             let mut line = session.id.drive.clone();
@@ -265,29 +278,34 @@ impl Render for Popup {
             .child(
                 row()
                     .flex_none()
-                    .min_h(px(TRAY_HEADER))
+                    .h(px(header(&self.snap, t)))
                     .p(px(8.))
                     .gap(px(12.))
                     .child(logo(true, 38.))
                     .child(
                         col()
                             .flex_1()
-                            .child(div().font_weight(FontWeight::MEDIUM).child(top))
-                            .child(t.help(sub))
+                            .min_w_0()
+                            .child(div().truncate().font_weight(FontWeight::MEDIUM).child(top))
+                            .child(t.help(sub).truncate())
                             .when_some(
                                 self.snap.session.as_ref().filter(|s| s.verified()),
                                 |d, s| {
                                     let (r, w) = s.history.rates();
                                     d.child(
                                         row()
-                                            .flex_wrap()
-                                            .gap(px(10.))
+                                            .gap(px(6.))
                                             .child(
                                                 t.help(format!("Read {r}"))
+                                                    .text_size(px(11. * t.scale))
+                                                    .truncate()
                                                     .text_color(rgb(t.accent)),
                                             )
                                             .child(
-                                                t.help(format!("Write {w}")).text_color(rgb(t.fg)),
+                                                t.help(format!("Write {w}"))
+                                                    .text_size(px(11. * t.scale))
+                                                    .truncate()
+                                                    .text_color(rgb(t.fg)),
                                             ),
                                     )
                                 },
@@ -301,7 +319,7 @@ impl Render for Popup {
                 .id(("item", i))
                 .role(Role::MenuItem)
                 .aria_label(r.label.clone())
-                .min_h(px(TRAY_ROW))
+                .min_h(px(row_height(t)))
                 .gap(px(TRAY_ICONGAP))
                 .px(px(TRAY_ROWINSET))
                 .rounded(px(6.))

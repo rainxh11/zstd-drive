@@ -172,6 +172,7 @@ impl State {
             "quota": s.volume.quota, "available": space.available, "main": main, "format":2, "wal": 0,
             "shm": 0, "allocated": main, "host_free": space.host_free,
             "read_bytes":counts.read_bytes.load(Relaxed),"write_bytes":counts.write_bytes.load(Relaxed),
+            "compression_threads": self.e.policy.threads()?,
             "gpu": self.shadow.report.lock().ok().map(|r| r.clone()),
             "policy": self.e.policy.stats()?, "cache": self.e.db().cache_stats()?,
             "handles": self.e.active(), "latched": self.e.healthy().is_err(), "raw": self.e.raw,
@@ -873,6 +874,16 @@ pub fn run(
                 && !s.draining
             {
                 s.shadow = z::gpu::Shadow::new(mode);
+                return "updated".into();
+            }
+            if let Some(id) = &managed
+                && let Some(n) = msg
+                    .strip_prefix(&format!("threads-managed {uuid} {} ", id.mount_id))
+                    .and_then(|s| s.parse::<u8>().ok())
+                && session.matches()
+                && !s.draining
+                && s.e.policy.set_threads(n).is_ok()
+            {
                 return "updated".into();
             }
             if msg.starts_with("stop-managed ") {

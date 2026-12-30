@@ -360,7 +360,15 @@ pub struct PhysicalRead {
     pub error: Option<String>,
 }
 #[derive(serde::Deserialize)]
+pub struct WriteMeasurement {
+    pub encode_mib_s: f64,
+    pub threads: u8,
+    pub mib_s: f64,
+}
+#[derive(serde::Deserialize)]
 pub struct Comparison {
+    #[serde(default)]
+    pub writes: Vec<WriteMeasurement>,
     pub direct: PhysicalRead,
     pub drive: String,
     pub disk: u32,

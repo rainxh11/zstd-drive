@@ -1,4 +1,5 @@
 use super::*;
+use rayon::prelude::*;
 use std::{
     collections::VecDeque,
     sync::{Arc, Mutex},
@@ -10,6 +11,7 @@ pub struct Metrics {
     pub hole: u64,
     pub raw: u64,
     pub attempted: u64,
+    pub batch_encode_ns: u64,
     pub compressed: u64,
     pub levels: [u64; 6],
     pub stale: u64,
@@ -43,6 +45,8 @@ impl Heat {
 }
 #[derive(Default, Clone)]
 pub struct Options {
+    /// Zero selects available logical processors, capped to bound per-volume memory.
+    pub threads: u8,
     pub adaptive: bool,
     pub fixed: Option<i32>,
     pub scratch: Vec<String>,
@@ -73,18 +77,19 @@ fn classify(p: &Options, attrs: u32, path: &[Vec<u8>]) -> i32 {
 }
 #[derive(Clone)]
 pub struct Policy(Arc<Mutex<Inner>>);
-// The writer encodes one full chunk while a single reusable worker encodes
-// its neighbour. Only owned data crosses the thread boundary.
-type Encoded = Result<Option<zd_codec::Chunk>>;
-struct Work {
-    volume: Volume,
-    key: Key,
-    level: i32,
-    bytes: Vec<u8>,
-    reply: std::sync::mpsc::SyncSender<Encoded>,
+pub const MAX_THREADS: u8 = 32;
+pub fn compression_threads(requested: u8) -> usize {
+    if requested == 0 {
+        std::thread::available_parallelism()
+            .map_or(1, usize::from)
+            .min(MAX_THREADS as usize)
+    } else {
+        requested.min(MAX_THREADS) as usize
+    }
 }
 struct Inner {
-    worker: Option<std::sync::mpsc::SyncSender<Work>>,
+    pool: Option<Arc<rayon::ThreadPool>>,
+    threads: usize,
     start: Instant,
     opts: Options,
     heat: HashMap<Key, Heat>,
@@ -93,6 +98,18 @@ struct Inner {
     stats: Metrics,
 }
 impl Inner {
+    fn set_threads(&mut self, n: u8) -> Result<()> {
+        if n > MAX_THREADS {
+            return Err(Invalid);
+        }
+        let count = compression_threads(n);
+        if self.threads != count {
+            self.pool = None;
+            self.threads = count;
+        }
+        self.opts.threads = n;
+        Ok(())
+    }
     fn class(&mut self, c: &Index, id: NodeId) -> Result<i32> {
         let attrs = c.nodes.get(&id).ok_or(Missing)?.attrs;
         if let Some(&(a, l)) = self.paths.get(&id)
@@ -154,7 +171,8 @@ impl Default for Policy {
         Self(Arc::new(Mutex::new(Inner {
             start: Instant::now(),
             opts: Options::default(),
-            worker: None,
+            pool: None,
+            threads: compression_threads(0),
             heat: HashMap::new(),
             order: VecDeque::new(),
             paths: HashMap::new(),
@@ -168,6 +186,7 @@ impl Policy {
     }
     pub fn configure(&self, opts: Options) -> Result<()> {
         let mut p = self.lock()?;
+        p.set_threads(opts.threads)?;
         p.opts = opts;
         p.paths.clear();
         Ok(())
@@ -179,54 +198,73 @@ impl Policy {
         self.lock()?.paths.clear();
         Ok(())
     }
-    pub(crate) fn start_encode(
+    pub fn set_threads(&self, n: u8) -> Result<()> {
+        self.lock()?.set_threads(n)
+    }
+    pub fn threads(&self) -> Result<usize> {
+        Ok(self.lock()?.threads)
+    }
+
+    // Plan adaptive levels on the writer. Indexed parallel collection preserves
+    // frame order and joins every task before the borrowed input can be released.
+    pub(crate) fn encode_full(
         &self,
         c: &Index,
         v: &Volume,
-        key: Key,
+        id: NodeId,
+        first: u64,
         src: &[u8],
-    ) -> Result<std::sync::mpsc::Receiver<Encoded>> {
-        let mut p = self.lock()?;
-        if p.worker.is_none() {
-            let (tx, rx) = std::sync::mpsc::sync_channel::<Work>(1);
-            std::thread::Builder::new()
-                .name("zstd-encoder".into())
-                .spawn(move || {
-                    while let Ok(w) = rx.recv() {
-                        let result = w
-                            .volume
-                            .address(w.key.0, w.key.1)
-                            .encode(&w.bytes, w.level)
-                            .map_err(StoreError::from);
-                        let _ = w.reply.send(result);
-                    }
-                })?;
-            p.worker = Some(tx);
-        }
-        let level = if src.iter().all(|&b| b == 0) {
-            0
-        } else {
-            p.level(c, v, key, false)?
+    ) -> Result<Vec<Option<zd_codec::Chunk>>> {
+        let started = Instant::now();
+        let (pool, levels) = {
+            let mut p = self.lock()?;
+            if p.pool.is_none() && p.threads > 1 {
+                let pool = rayon::ThreadPoolBuilder::new()
+                    .num_threads(p.threads)
+                    .thread_name(|i| format!("zstd-encoder-{i}"))
+                    .build()
+                    .map_err(std::io::Error::other)?;
+                p.pool = Some(Arc::new(pool));
+            }
+            let mut levels = Vec::with_capacity(src.len() / v.chunk);
+            for (i, data) in src.chunks_exact(v.chunk).enumerate() {
+                let level = if data.iter().all(|&b| b == 0) {
+                    0
+                } else {
+                    p.level(c, v, (id, first + i as u64), false)?
+                };
+                levels.push(level);
+            }
+            (p.pool.clone(), levels)
         };
-        p.stats.attempt(level);
-        let (reply, rx) = std::sync::mpsc::sync_channel(1);
-        p.worker
-            .as_ref()
-            .ok_or(Latched)?
-            .send(Work {
-                volume: v.clone(),
-                key,
-                level,
-                bytes: src.to_vec(),
-                reply,
-            })
-            .map_err(|_| Latched)?;
-        Ok(rx)
-    }
-    pub(crate) fn finish_encode(&self, reply: std::sync::mpsc::Receiver<Encoded>) -> Encoded {
-        let chunk = reply.recv().map_err(|_| Latched)??;
-        self.lock()?.stats.record(&chunk);
-        Ok(chunk)
+        let encode = |(i, bytes): (usize, &[u8])| {
+            v.address(id, first + i as u64)
+                .encode(bytes, levels[i])
+                .map_err(StoreError::from)
+        };
+        let chunks: Vec<_> = if let Some(pool) = pool {
+            pool.install(|| {
+                src.par_chunks_exact(v.chunk)
+                    .enumerate()
+                    .map(encode)
+                    .collect::<Result<Vec<_>>>()
+            })?
+        } else {
+            src.chunks_exact(v.chunk)
+                .enumerate()
+                .map(encode)
+                .collect::<Result<Vec<_>>>()?
+        };
+        let mut p = self.lock()?;
+        p.stats.batch_encode_ns = p
+            .stats
+            .batch_encode_ns
+            .saturating_add(started.elapsed().as_nanos() as u64);
+        for (level, chunk) in levels.into_iter().zip(&chunks) {
+            p.stats.attempt(level);
+            p.stats.record(chunk);
+        }
+        Ok(chunks)
     }
     pub(crate) fn encode(
         &self,
@@ -465,4 +503,45 @@ fn stale_job() {
     assert_eq!(e.db().load(&e.store.volume, id, 0).unwrap(), vec![8; 65536]);
     assert!(e.policy.stats().unwrap().reclaimed > 0);
     e.shutdown().unwrap();
+}
+
+#[test]
+fn parallel_writes_preserve_order_and_partial_chunks() {
+    let d = tempfile::tempdir().unwrap();
+    let path = d.path().join("parallel.zdrive");
+    let chunk = 16384;
+    let v = Store::format(&path, b"owner", 1 << 30, chunk, 3).unwrap();
+    let mut e = Engine::mount(&path, b"owner").unwrap();
+    assert_eq!(e.policy.threads().unwrap(), compression_threads(0));
+    assert!(e.policy.set_threads(33).is_err());
+    let id = e.create(r"\x", false, 0).unwrap();
+    let mut expected = vec![0; 134 * chunk];
+    for n in [1, 2, 4, 6, 8, 12, 0] {
+        e.policy.set_threads(n).unwrap();
+        let data: Vec<_> = (0..132 * chunk + 17)
+            .map(|i| {
+                if (i / chunk) % 5 == 0 {
+                    0
+                } else {
+                    (i / chunk) as u8 + n
+                }
+            })
+            .collect();
+        let off = usize::from(n) + 7;
+        e.write(id, Some(off as u64), &data, false).unwrap();
+        expected[off..off + data.len()].copy_from_slice(&data);
+        let mut got = vec![0; expected.len()];
+        read(e.db(), &v, id, 0, &mut got).unwrap();
+        assert_eq!(got, expected);
+        let p = e.policy.lock().unwrap();
+        assert_eq!(
+            p.pool.as_ref().map_or(1, |p| p.current_num_threads()),
+            compression_threads(n)
+        );
+    }
+    e.shutdown().unwrap();
+    Store::open(&path, Some(b"owner"))
+        .unwrap()
+        .check(true)
+        .unwrap();
 }
