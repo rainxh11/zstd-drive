@@ -162,19 +162,15 @@ impl State {
             approved: AtomicBool::new(false),
         })
     }
-    fn available(&self) -> z::Result<u64> {
-        let s = self.e.store();
-        let (_, budget) = z::space(&s.path)?;
-        Ok((s.volume.quota - self.e.used()).min(budget.saturating_sub(8 << 20) / 3))
-    }
     fn stats(&self, counts: &Counts) -> anyhow::Result<serde_json::Value> {
         let s = self.e.store();
         let p = &s.path;
         let main = os::allocated(p)?;
+        let space = s.volume_space(self.e.used())?;
         Ok(serde_json::json!({
             "uuid": s.volume.uuid, "pid": std::process::id(), "logical": self.e.used(),
-            "quota": s.volume.quota, "available": self.available()?, "main": main, "format":2, "wal": 0,
-            "shm": 0, "allocated": main, "host_free": z::space(p)?.0,
+            "quota": s.volume.quota, "available": space.available, "main": main, "format":2, "wal": 0,
+            "shm": 0, "allocated": main, "host_free": space.host_free,
             "read_bytes":counts.read_bytes.load(Relaxed),"write_bytes":counts.write_bytes.load(Relaxed),
             "gpu": self.shadow.report.lock().ok().map(|r| r.clone()),
             "policy": self.e.policy.stats()?, "cache": self.e.db().cache_stats()?,
@@ -206,8 +202,161 @@ struct Counts {
     peak_bytes: AtomicU64,
     started: [Mutex<Option<Instant>>; 4],
 }
-// WinFsp supplies six synchronous workers. Keep borrowed buffers on the callback
-// stack and cap their aggregate size separately from the dispatcher thread bound.
+// Borrowed WinFsp buffers can be much larger than our staging budget. A single
+// writer ticket spans all segments, including appends, so another request can't
+// interleave them. No waiting callback reserves space for data it hasn't staged.
+const SEGMENT: usize = 8 << 20;
+
+fn transfer(
+    counts: &Counts,
+    offset: u64,
+    size: usize,
+    mut operation: impl FnMut(u64, std::ops::Range<usize>) -> z::Result<usize>,
+) -> Result<u32> {
+    if size > u32::MAX as usize || offset.checked_add(size as u64).is_none() {
+        return Err(FspError::NTSTATUS(STATUS_INVALID_PARAMETER));
+    }
+    let _buffer = counts.buffer(size.min(SEGMENT))?;
+    let mut done = 0;
+    while done < size {
+        let len = (size - done).min(SEGMENT);
+        match operation(offset + done as u64, done..done + len) {
+            Ok(n) if n == len => done += n,
+            Ok(n) if n < len => return Ok((done + n) as u32),
+            Ok(_) => return Err(FspError::NTSTATUS(STATUS_IO_DEVICE_ERROR)),
+            Err(err) if done == 0 => return Err(status(err)),
+            // WinFsp can return either an error or a byte count. A successful
+            // prefix may already be durable, so never ask callers to retry it.
+            Err(_) => break,
+        }
+    }
+    Ok(done as u32)
+}
+
+#[test]
+fn large_transfers_stage_only_one_segment() {
+    let counts = Counts::default();
+    let mut next = 0;
+    let len = 192 << 20;
+    let n = transfer(&counts, 123, len, |pos, range| {
+        assert_eq!(pos, 123 + next as u64);
+        assert_eq!(range.start, next);
+        assert!(range.len() <= SEGMENT);
+        next = range.end;
+        Ok(range.len())
+    })
+    .unwrap();
+    assert_eq!(n as usize, len);
+    assert_eq!(next, len);
+    assert_eq!(counts.bytes.load(Relaxed), 0);
+    assert_eq!(counts.peak_bytes.load(Relaxed), SEGMENT as u64);
+}
+
+#[test]
+fn partial_transfers_return_only_the_completed_prefix() {
+    let counts = Counts::default();
+    let len = 3 * SEGMENT;
+    for (short, extra) in [(Ok(0), 0), (Ok(17), 17), (Err(z::StoreError::Full), 0)] {
+        let mut short = Some(short);
+        let n = transfer(&counts, 0, len, |pos, range| {
+            if pos == 0 {
+                Ok(range.len())
+            } else {
+                short.take().unwrap()
+            }
+        })
+        .unwrap();
+        assert_eq!(n as usize, SEGMENT + extra);
+    }
+    assert!(matches!(
+        transfer(&counts, 0, len, |_, _| Err(z::StoreError::Full)),
+        Err(FspError::NTSTATUS(STATUS_DISK_FULL))
+    ));
+    assert!(transfer(&counts, u64::MAX, len, |_, _| unreachable!()).is_err());
+    assert_eq!(counts.bytes.load(Relaxed), 0);
+}
+
+#[test]
+fn concurrent_segmented_appends_stay_contiguous() {
+    // Invoke the adapter directly with an isolated engine, no WinFsp mount.
+    let path = std::env::temp_dir().join(format!("zd-append-{}.zdrive", std::process::id()));
+    let v = z::Store::format(&path, b"test", 64 << 20, 65536, 3).unwrap();
+    let mut e = Engine::mount(&path, b"test").unwrap();
+    let id = e.create("append", false, 0).unwrap();
+    let file = File {
+        id,
+        h: e.register(id).unwrap(),
+        _granted: 0,
+        approved: AtomicBool::new(false),
+    };
+    let fs = Fs {
+        state: Arc::new(z::WriterQueue::new(
+            State {
+                e,
+                shadow: z::gpu::Shadow::new("off"),
+                draining: false,
+                alloc: HashMap::new(),
+                cleaned: HashMap::new(),
+                origins: HashMap::new(),
+            },
+            7,
+        )),
+        sd: Vec::new(),
+        counts: Arc::default(),
+        v,
+    };
+    let len = SEGMENT + 51;
+    let gate = std::sync::Barrier::new(2);
+    std::thread::scope(|scope| {
+        for byte in [1, 2] {
+            let (fs, file, gate) = (&fs, &file, &gate);
+            scope.spawn(move || {
+                let bytes = vec![byte; len];
+                gate.wait();
+                let n = fs
+                    .write(
+                        file,
+                        &bytes,
+                        u64::MAX,
+                        true,
+                        false,
+                        &mut FileInfo::default(),
+                    )
+                    .unwrap();
+                assert_eq!(n as usize, len);
+            });
+        }
+    });
+    let mut out = vec![0; 2 * len + 7];
+    assert_eq!(fs.read(&file, &mut out, 0).unwrap() as usize, 2 * len);
+    assert_ne!(out[0], out[len]);
+    for block in out[..2 * len].chunks_exact(len) {
+        assert!(block.iter().all(|&v| v == block[0]));
+    }
+    assert_eq!(
+        fs.write(
+            &file,
+            &out[..len],
+            (len + 1) as u64,
+            false,
+            true,
+            &mut FileInfo::default()
+        )
+        .unwrap() as usize,
+        len - 1
+    );
+    assert_eq!(fs.counts.peak_bytes.load(Relaxed), SEGMENT as u64);
+    fs.close(file);
+    Arc::into_inner(fs.state)
+        .unwrap()
+        .into_inner()
+        .unwrap()
+        .e
+        .shutdown()
+        .unwrap();
+    std::fs::remove_file(path).unwrap();
+}
+
 struct CountGuard<'a>(&'a AtomicU64, u64);
 impl Drop for CountGuard<'_> {
     fn drop(&mut self) {
@@ -385,7 +534,6 @@ impl FileSystemContext for Fs {
     }
     fn read(&self, c: &File, b: &mut [u8], off: u64) -> Result<u32> {
         let index = self.counts.read.fetch_add(1, Relaxed) as usize % self.counts.started.len();
-        let _buffer = self.counts.buffer(b.len())?;
         let waiting = self.counts.queue();
         let r = self
             .state
@@ -395,15 +543,16 @@ impl FileSystemContext for Fs {
         let _reader = self.counts.start(index);
         let shadow = r.shadow.eligible(b.len());
         let mut batch = vec![];
-        let len = z::read_observed(r.e.db(), &self.v, c.id, off, b, |f, bytes| {
-            if shadow && batch.len() < 256 && (batch.len() + 1) * self.v.chunk <= 8 << 20 {
-                batch.push((f, bytes));
-                if batch.len() == 256 || batch.len() * self.v.chunk == 8 << 20 {
-                    r.shadow.submit(std::mem::take(&mut batch));
+        let len = transfer(&self.counts, off, b.len(), |pos, range| {
+            z::read_observed(r.e.db(), &self.v, c.id, pos, &mut b[range], |f, bytes| {
+                if shadow && batch.len() < 256 && (batch.len() + 1) * self.v.chunk <= 8 << 20 {
+                    batch.push((f, bytes));
+                    if batch.len() == 256 || batch.len() * self.v.chunk == 8 << 20 {
+                        r.shadow.submit(std::mem::take(&mut batch));
+                    }
                 }
-            }
-        })
-        .map_err(status)?;
+            })
+        })?;
         if shadow && !batch.is_empty() {
             r.shadow.submit(batch);
         }
@@ -411,7 +560,7 @@ impl FileSystemContext for Fs {
         if len == 0 && !b.is_empty() {
             return Err(FspError::NTSTATUS(STATUS_END_OF_FILE));
         }
-        Ok(len as u32)
+        Ok(len)
     }
     fn write(
         &self,
@@ -422,15 +571,19 @@ impl FileSystemContext for Fs {
         constrained: bool,
         f: &mut FileInfo,
     ) -> Result<u32> {
-        let _buffer = self.counts.buffer(b.len())?;
         self.counts.write.fetch_add(1, Relaxed);
         let mut s = self.state()?;
-        let len =
-            s.e.write(c.id, (!append).then_some(off), b, constrained)
-                .map_err(status)?;
+        let len = transfer(
+            &self.counts,
+            if append { 0 } else { off },
+            b.len(),
+            |pos, range| {
+                s.e.write(c.id, (!append).then_some(pos), &b[range], constrained)
+            },
+        )?;
         s.fill(c.id, f)?;
         self.counts.write_bytes.fetch_add(len as u64, Relaxed);
-        Ok(len as u32)
+        Ok(len)
     }
     fn set_basic_info(
         &self,
@@ -522,7 +675,11 @@ impl FileSystemContext for Fs {
     fn get_volume_info(&self, v: &mut VolumeInfo) -> Result<()> {
         let s = self.state()?;
         v.total_size = self.v.quota;
-        v.free_size = s.available().map_err(status)?;
+        v.free_size =
+            s.e.store()
+                .volume_space(s.e.used())
+                .map_err(status)?
+                .available;
         v.set_volume_label("50LAB ZDrive");
         Ok(())
     }
@@ -542,6 +699,8 @@ impl FileSystemContext for Fs {
     ) -> Result<u32> {
         let s = self.state()?;
         let db = s.e.db();
+        let len = b.len().min(SEGMENT);
+        let b = &mut b[..len];
         let _buffer = self.counts.buffer(b.len())?;
         let mut count = 0;
         let marker = m.inner_as_cstr().map(name).transpose()?.unwrap_or_default();

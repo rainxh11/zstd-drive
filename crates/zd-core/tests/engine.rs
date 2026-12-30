@@ -403,3 +403,112 @@ fn pinned_snapshot_survives_eviction_and_delete() {
     );
     e.shutdown().unwrap();
 }
+
+#[test]
+fn shrink_only_closed_and_clean_preserves_volume_and_packs_holes() {
+    let (_d, p, mut e) = setup();
+    let uuid = e.store().volume.uuid;
+    let remove = e.create("discard", false, 0).unwrap();
+    let keep = e.create("keep", false, 0).unwrap();
+    let mut bytes = vec![0u8; 65536];
+    let mut seed = 317u32;
+    for byte in &mut bytes {
+        seed ^= seed << 13;
+        seed ^= seed >> 17;
+        seed ^= seed << 5;
+        *byte = seed as u8;
+    }
+    e.write(remove, Some(0), &bytes, false).unwrap();
+    e.write(keep, Some(0), &bytes, false).unwrap();
+    e.write(keep, Some(1 << 30), b"compressed tail", false)
+        .unwrap();
+    e.unlink(remove).unwrap();
+    assert!(matches!(
+        Store::shrink(&p, b"test", uuid, |_| {}),
+        Err(Busy)
+    ));
+    e.shutdown().unwrap();
+    let before = std::fs::metadata(&p).unwrap().len();
+    let original = std::fs::read(&p).unwrap();
+    assert!(matches!(
+        Store::shrink(&p, b"other", uuid, |_| {}),
+        Err(Denied)
+    ));
+    assert!(matches!(
+        Store::shrink(&p, b"test", Default::default(), |_| {}),
+        Err(Invalid)
+    ));
+    assert_eq!(original, std::fs::read(&p).unwrap());
+    let mut progress = vec![];
+    Store::shrink(&p, b"test", uuid, |n| progress.push(n)).unwrap();
+    assert_eq!(progress.first(), Some(&0));
+    assert_eq!(progress.last(), Some(&100));
+    assert!(progress.windows(2).all(|w| w[0] < w[1]));
+    let packed = std::fs::metadata(&p).unwrap().len();
+    assert!(packed < before);
+    Store::shrink(&p, b"test", uuid, |_| {}).unwrap();
+    assert_eq!(std::fs::metadata(&p).unwrap().len(), packed);
+    let s = Store::open(&p, None).unwrap();
+    assert_eq!(s.volume.uuid, uuid);
+    assert_eq!(s.volume.quota, 6 << 30);
+    assert!(s.volume.clean);
+    assert_eq!(s.check(true).unwrap().logical, (1 << 30) + 15);
+    assert_eq!(s.db.load(&s.volume, keep, 0).unwrap(), bytes);
+    assert_eq!(
+        &s.db.load(&s.volume, keep, 1 << 14).unwrap()[..15],
+        b"compressed tail"
+    );
+    drop(s);
+    drop(Engine::mount(&p, b"test").unwrap());
+    assert!(matches!(
+        Store::shrink(&p, b"test", uuid, |_| {}),
+        Err(Latched)
+    ));
+}
+
+#[test]
+fn interrupted_shrink_keeps_a_readable_root_during_both_moves() {
+    for cutoff in [45, 77] {
+        let (_d, path, mut e) = setup();
+        let uuid = e.store().volume.uuid;
+        let first = e.create("first", false, 0).unwrap();
+        let discard = e.create("discard", false, 0).unwrap();
+        let last = e.create("last", false, 0).unwrap();
+        let mut data = vec![0; 65536];
+        for i in 0..24u8 {
+            data.fill(i + 1);
+            let id = if i < 8 {
+                first
+            } else if i < 16 {
+                discard
+            } else {
+                last
+            };
+            e.write(id, None, &data, false).unwrap();
+        }
+        e.unlink(discard).unwrap();
+        e.shutdown().unwrap();
+        let stopped = std::panic::catch_unwind(|| {
+            Store::shrink(&path, b"test", uuid, |n| assert!(n < cutoff)).unwrap();
+        });
+        assert!(stopped.is_err());
+        let s = Store::open(&path, None).unwrap();
+        assert!(s.volume.clean);
+        assert_eq!(s.check(true).unwrap().chunks, 16);
+        for i in 0..8 {
+            assert_eq!(
+                s.db.load(&s.volume, first, i).unwrap(),
+                vec![i as u8 + 1; 65536]
+            );
+            assert_eq!(
+                s.db.load(&s.volume, last, i).unwrap(),
+                vec![i as u8 + 17; 65536]
+            );
+        }
+        drop(s);
+        Store::shrink(&path, b"test", uuid, |_| {}).unwrap();
+        let s = Store::open(&path, None).unwrap();
+        assert_eq!(s.check(true).unwrap().chunks, 16);
+        assert!(std::fs::metadata(&path).unwrap().len() < 131072);
+    }
+}

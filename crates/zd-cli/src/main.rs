@@ -65,6 +65,12 @@ enum Cmd {
         #[arg(long)]
         uuid: Option<String>,
     },
+    /// Pack live data and reclaim holes in a clean, unmounted volume.
+    Shrink {
+        path: PathBuf,
+        #[arg(long)]
+        uuid: uuid::Uuid,
+    },
     Inspect {
         path: PathBuf,
     },
@@ -173,6 +179,25 @@ fn export(s: &z::Store, to: &Path) -> Result<()> {
 fn online(cmd: Cmd) -> Result<()> {
     use zd_platform as os;
     match cmd {
+        Cmd::Shrink { path, uuid } => {
+            let path = os::backing(&path, false)?;
+            let before = os::allocated(&path)?;
+            let old_length = fs::metadata(&path)?.len();
+            let mut stdout = std::io::stdout().lock();
+            z::Store::shrink(&path, &os::owner()?, uuid, |percent| {
+                if percent < 100 {
+                    // A controller disconnect must not interrupt a root switch.
+                    let _ = writeln!(stdout, "{}", json!({"percent":percent}));
+                }
+            })?;
+            let allocated = os::allocated(&path)?;
+            let length = fs::metadata(&path)?.len();
+            writeln!(
+                stdout,
+                "{}",
+                json!({"percent":100,"before":before,"allocated":allocated,"length":length,"old_length":old_length})
+            )?;
+        }
         Cmd::Drives => println!("{}", json!(bench::drives())),
         Cmd::Benchmark { drive, qualify } => bench::run(&drive, qualify)?,
         Cmd::Create {
@@ -252,7 +277,7 @@ fn main() -> Result<()> {
             "{}",
             json!({
              "gpu":{"directstorage":z::gpu::Backend::DirectStorage.built(),"compute":z::gpu::Backend::Compute.built(),"default":"off","qualified_live_bins":0},
-             "format":2, "container":"zdrive-sparse", "auto_reclaim":true, "name_rule":z::names::RULE,
+             "format":2, "container":"zdrive-sparse", "auto_reclaim":true, "offline_shrink":true, "name_rule":z::names::RULE,
              "daily_qualified":false, "direct_execution":"failed on Windows build 26300 (error 1005)",
              "unsupported":["hardlinks","reparse","streams","EA","ACL changes","USN","reservation","multi-user"]
             })

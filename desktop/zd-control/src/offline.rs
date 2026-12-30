@@ -15,25 +15,25 @@ pub struct Create {
     pub chunk_kib: u16,
     pub level: u8,
 }
-pub fn quota(text: &str) -> Result<u64> {
-    for (unit, scale) in [
-        ("GiB", 1 << 30),
-        ("MiB", 1 << 20),
-        ("KiB", 1024),
-        ("B", 1),
-        ("", 1),
-    ] {
-        if let Some(n) = text.trim().strip_suffix(unit) {
-            return n
-                .trim()
-                .parse::<u64>()
-                .ok()
-                .and_then(|v| v.checked_mul(scale))
-                .filter(|v| *v > 0)
-                .context("Enter a positive number of bytes, KiB, MiB or GiB.");
-        }
+/// Match Windows' binary sizing while using the short unit names in the picker.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub enum QuotaUnit {
+    MB,
+    #[default]
+    GB,
+    TB,
+}
+impl QuotaUnit {
+    pub const ALL: [Self; 3] = [Self::MB, Self::GB, Self::TB];
+    pub const MAX: u16 = 1024;
+    pub fn bytes(self, amount: u16) -> u64 {
+        let shift = match self {
+            Self::MB => 20,
+            Self::GB => 30,
+            Self::TB => 40,
+        };
+        u64::from(amount.clamp(1, Self::MAX)) << shift
     }
-    unreachable!()
 }
 pub fn native(exe: &Path) -> Result<Command> {
     ensure!(
@@ -129,6 +129,47 @@ pub fn check(cli: &Path, path: &Path) -> Result<Report> {
     let r: Report = run(native(cli)?.arg("check").arg(path).arg("--full"))?;
     ensure!(r.full && r.nodes > 0, "Incomplete full check");
     Ok(r)
+}
+
+#[derive(serde::Deserialize)]
+pub struct ShrinkResult {
+    pub before: u64,
+    pub allocated: u64,
+    pub old_length: u64,
+    pub length: u64,
+}
+
+#[cfg(windows)]
+pub fn shrink(cli: &Path, volume: &Volume, mut progress: impl FnMut(u8)) -> Result<ShrinkResult> {
+    let mut child = native(cli)?
+        .arg("shrink")
+        .arg(&volume.path)
+        .arg("--uuid")
+        .arg(volume.info.uuid.to_string())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()?;
+    let mut result = None;
+    let mut last = 0;
+    let out = child.stdout.take().context("Missing shrink stream")?;
+    // Always drain the stream and wait for the child before allowing another job.
+    for line in BufReader::new(out).lines() {
+        let Ok(line) = line else { break };
+        let Ok(msg) = serde_json::from_str::<serde_json::Value>(&line) else {
+            continue;
+        };
+        if let Some(pct) = msg["percent"].as_u64() {
+            if pct == 100 {
+                result = serde_json::from_value(msg).ok();
+            } else if pct < 100 && pct > last {
+                progress(pct as u8);
+                last = pct;
+            }
+        }
+    }
+    let output = child.wait_with_output()?;
+    validate_status(output.status.success(), &output.stderr)?;
+    result.context("Shrink result missing. Check the closed volume.")
 }
 
 pub fn destination(source: &Path, to: &Path) -> Result<()> {
@@ -236,10 +277,11 @@ mod tests {
     use super::*;
     #[test]
     fn units() {
-        assert_eq!(quota("2 GiB").unwrap(), 2 << 30);
-        for s in ["0", "-1", "1GB", "29700000000000GiB", "1.5MiB", ""] {
-            assert!(quota(s).is_err());
-        }
+        assert_eq!(QuotaUnit::default().bytes(2), 2 << 30);
+        assert_eq!(QuotaUnit::MB.bytes(0), 1 << 20);
+        assert_eq!(QuotaUnit::MB.bytes(1024), QuotaUnit::GB.bytes(1));
+        assert_eq!(QuotaUnit::GB.bytes(1024), QuotaUnit::TB.bytes(1));
+        assert_eq!(QuotaUnit::TB.bytes(u16::MAX), 1 << 50);
     }
     #[test]
     fn failed_and_incomplete_cli() {

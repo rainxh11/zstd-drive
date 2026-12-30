@@ -1,12 +1,13 @@
 //! ZDrive v2. Roots are published only after their dependencies are durable.
 //! An invalid root fails closed. Never guess that an older root is safe after reclaim.
 use super::*;
+mod shrink;
 const MAGIC: &[u8; 8] = b"ZDRIVE\0\x02";
 const PAGE: usize = 4096;
 const START: u64 = 65536;
 const MAX_META: usize = 32 << 20;
 const MAX_CHAIN: usize = 4096;
-const INDEX_LIMIT: usize = 128 << 20;
+pub(super) const INDEX_LIMIT: usize = 128 << 20;
 const SNAPSHOT_EDITS: usize = 8192;
 
 fn bad() -> StoreError {
@@ -432,7 +433,7 @@ impl Disk {
                 {
                     return Err(Full);
                 }
-                require_space(path, data.len() as u64 + (1 << 20))?;
+                require_volume_space(path, data.len() as u64 + (1 << 20))?;
                 prev = Some(self.record(f, &data)?);
             }
         }
@@ -455,7 +456,7 @@ impl Disk {
         if data.len() > MAX_META {
             return Err(Full);
         }
-        require_space(path, data.len() as u64 + (1 << 20))?;
+        require_volume_space(path, data.len() as u64 + (1 << 20))?;
         let head = self.record(f, &data)?;
         self.sync(f)?;
         hooks.hit(Point::DataDurable)?;

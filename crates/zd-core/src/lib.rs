@@ -124,7 +124,7 @@ impl Engine {
     }
     fn start(mut store: Store) -> Result<Self> {
         let report = store.check(!store.volume.clean)?;
-        require_space(&store.path, 16 << 20)?;
+        require_volume_space(&store.path, 16 << 20)?;
         store.begin_mount()?;
         store.commit(Batch::default(), false, &Hooks::default())?;
         let mut e = Self {
@@ -187,14 +187,9 @@ impl Engine {
 
     fn change<T>(
         &mut self,
-        extra: u64,
         f: impl FnOnce(&Index, &mut Batch, &Volume, &Hooks, i64) -> Result<T>,
     ) -> Result<T> {
         self.healthy()?;
-        require_space(
-            &self.store.path,
-            (8u64 << 20).saturating_add(extra.saturating_mul(2)),
-        )?;
         let mut batch = Batch::default();
         let value = f(
             self.db(),
@@ -203,6 +198,9 @@ impl Engine {
             &self.hooks,
             (self.clock)(),
         )?;
+        // Check the staged, encoded batch before publication. A refusal here
+        // leaves the mounted volume healthy and the old root untouched.
+        batch.check_space(&self.store.path)?;
         self.hooks.hit(Point::BeforeCommit)?;
         if let Err(error) = self
             .store
@@ -215,7 +213,7 @@ impl Engine {
         Ok(value)
     }
     pub fn create(&mut self, path: &str, dir: bool, attrs: u32) -> Result<NodeId> {
-        self.change(0, |c, b, _, _, t| {
+        self.change(|c, b, _, _, t| {
             let (p, n) = parent(c, path)?;
             match child(c, p, n) {
                 Ok(_) => return Err(Exists),
@@ -240,7 +238,7 @@ impl Engine {
         })
     }
     pub fn basic(&mut self, id: NodeId, attrs: Option<u32>, times: [u64; 4]) -> Result<()> {
-        self.change(0, |c, b, _, _, t| {
+        self.change(|c, b, _, _, t| {
             let mut n = node(c, id)?;
             let attrs = attrs.map_or(n.attrs, |a| (a & !0x90) | (n.attrs & 16));
             let mut fields = n.times;
@@ -266,7 +264,7 @@ impl Engine {
         if id == ROOT {
             return Err(Denied);
         }
-        let old = self.change(0, |c, b, _, hooks, t| {
+        let old = self.change(|c, b, _, hooks, t| {
             let (src, _) = entry(c, id)?;
             let (p, name) = parent(c, dst)?;
             let mut a = p;
@@ -310,7 +308,7 @@ impl Engine {
         Ok(())
     }
     pub fn unlink(&mut self, id: NodeId) -> Result<()> {
-        self.change(0, |c, b, _, _, t| {
+        self.change(|c, b, _, _, t| {
             let (p, _) = entry(c, id)?;
             orphan(c, b, id)?;
             touch(c, b, p, t)
@@ -338,7 +336,7 @@ impl Engine {
             return Err(Denied);
         }
 
-        self.change(0, |_, b, _, _, _| {
+        self.change(|_, b, _, _, _| {
             b.cut(id, 0);
             b.remove(id);
             Ok(())

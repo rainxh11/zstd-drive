@@ -28,7 +28,7 @@ Use **Windows 11 x64** and a fixed local **NTFS** drive. Install [WinFsp](https:
 
 ### Windows setup
 
-1. Open the [latest release](https://github.com/rainxh11/zstd-drive/releases/latest) and download the `-setup.exe` asset. Compare `Get-FileHash .\ZstdDrive-0.1.0-setup.exe` with `SHA256SUMS.txt`.
+1. Open the [latest release](https://github.com/rainxh11/zstd-drive/releases/latest) and download the `-setup.exe` asset. Compare `Get-FileHash .\ZstdDrive-0.1.1-setup.exe` with `SHA256SUMS.txt`.
 2. Choose a new or empty folder. By default, use `%LOCALAPPDATA%\Programs\ZstdDrive`. Choose whether to create a desktop shortcut and launch immediately.
 3. Click **Install**. Setup checks the embedded ZIP and each file before moving the complete package into place.
 
@@ -63,9 +63,9 @@ For a manual update, install to a fresh folder and reopen your existing containe
 ## Your first drive
 
 1. Open **New volume** and choose **Browse**. Pick a local NTFS location outside sync folders. Use a new subfolder so you get a private directory for your account.
-2. Enter a quota such as `100GiB`. Start with **64 KiB** chunks and **Zstd level 3**. Choose **Create volume**.
+2. Under **Logical quota**, drag the slider, type a number or use the chevrons to step from 1 to 1,024. Choose **MB**, **GB** or **TB**. For a 1 TiB volume, select **1 TB** or **1,024 GB**. Start with **64 KiB** chunks and **Zstd level 3**. Choose **Create volume**.
 3. Select a free drive letter, choose **Mount**, then open the drive in Explorer. Only files you put on the new drive participate in compression.
-4. Open **Volumes** to compare logical usage with **Allocated on host** and see the last hour of reads and writes. Right-click the tray icon for current speeds.
+4. Open **Volumes** to compare logical usage with **Allocated on host** and see the last hour of reads and writes. Right-click the tray icon for current speeds. Scroll or move to the right edge to reveal the scrollbar.
 5. Close files and choose **Unmount** when finished. Closing the window with a drive mounted hides it to the tray. Use **Open container** to mount the same file later.
 
 | Create a volume | Manage startup and GPU settings |
@@ -74,7 +74,22 @@ For a manual update, install to a fresh folder and reopen your existing containe
 
 **Startup.** On first launch the desktop app enables startup for your account by default. Change this in **Settings**. Enable **Auto-mount** on individual volumes to restore them at launch. Preferences live in `%USERPROFILE%\.zdrive\config.toml`. Use the same Windows account to mount them again.
 
-**Space.** Watch free space on the backing disk. Leave at least 10 GiB or 5% of its capacity, whichever is greater, plus room for pending writes. You can run out of writable space before reaching the quota. See [storage layout and reclamation](STORAGE.md).
+**Space.** Compare **Available to write** with free space on the disk holding the `.zdrive` file. Windows shows the smaller of unused quota and the estimated space for uncompressed data after reserves. A large, empty volume can still show a red bar when the backing disk has much less space than the quota. Free space on that disk to increase the write budget. See [storage layout and reclamation](STORAGE.md).
+
+## Reclaim space
+
+Close open files, unmount the drive, then choose **Shrink…** on its volume page. Confirm **Shrink volume** and follow the percentage bar. Shrinking packs the live data and index into a shorter file and preserves the quota. Compare **Size on disk** before and after. Windows may have already released most of the empty space.
+
+In **Volumes → Automatic shrink**, choose either or both options for each volume.
+
+- **After every clean unmount** runs once the desktop app confirms the drive has closed.
+- **On a schedule** lets you drag the arc or type a whole number and choose minutes, hours or days. The arrows step by one. Choose any interval from **30 minutes to 30 days**.
+
+Keep ZstdDrive running in the tray for scheduled work. A due job waits for a clean unmount and never disconnects a drive. If you exit, the app checks for overdue work at the next launch. A successful shrink restarts the interval. Remove saved schedules in **Settings**.
+
+Keep an independent copy. For fragmented volumes, leave room on the backing disk for a temporary copy of the live compressed data plus metadata and the free-space reserve.
+
+![Automatic shrink after unmount and every three hours](assets/screenshots/schedule.png)
 
 ## Benchmarks
 
@@ -117,6 +132,14 @@ $info = .\zdrive.exe stats Z: --json | ConvertFrom-Json
 $info
 # After confirming the volume and closing your files
 .\zdrive.exe unmount Z: --uuid $info.uuid
+~~~
+
+Once the mount process exits, you can also pack the volume from the first window. Check the UUID against the value printed at creation before proceeding.
+
+~~~powershell
+$closed = .\zdrive.exe inspect $volume | ConvertFrom-Json
+$closed.uuid
+.\zdrive.exe shrink $volume --uuid $closed.uuid
 ~~~
 
 List available drives and compare decoders on the host disk.

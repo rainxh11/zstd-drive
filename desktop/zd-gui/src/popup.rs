@@ -21,7 +21,7 @@ pub struct Popup {
     pressed: Option<(usize, String)>,
     prefix: String,
     typed: Instant,
-    scroll: ScrollHandle,
+    scroll: crate::scroll::ScrollArea,
     send: Option<Sender<Choice>>,
 }
 pub fn height(s: &Snapshot, t: Theme) -> f32 {
@@ -87,7 +87,7 @@ pub fn open(
                     pressed: None,
                     prefix: String::new(),
                     typed: Instant::now(),
-                    scroll: ScrollHandle::new(),
+                    scroll: Default::default(),
                     send: Some(send),
                 }
             });
@@ -185,7 +185,7 @@ impl Popup {
             _ => return,
         }
         self.pressed = None;
-        self.scroll.scroll_to_item(self.selected + 1);
+        self.scroll.handle.scroll_to_item(self.selected + 1);
         cx.notify();
     }
     fn summary(&self) -> (String, String) {
@@ -245,8 +245,6 @@ impl Render for Popup {
             .aria_description(format!("{full} {top} {sub}"))
             .track_focus(&self.focus)
             .size_full()
-            .overflow_y_scroll()
-            .track_scroll(&self.scroll)
             .bg(tint(
                 if t.contrast { t.bg } else { MENU },
                 t.alpha.max(ALPHA_MENUTINTMIN),
@@ -341,7 +339,7 @@ impl Render for Popup {
         if let Some(reason) = self.rows.iter().find_map(|r| r.disabled) {
             menu = menu.child(t.help(reason))
         }
-        menu
+        self.scroll.attach(menu, t)
     }
 }
 #[cfg(test)]

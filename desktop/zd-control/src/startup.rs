@@ -19,6 +19,46 @@ pub struct AutoMount {
     pub uuid: Uuid,
 }
 
+pub const SHRINK_MIN_MINUTES: u32 = 30;
+pub const SHRINK_MAX_MINUTES: u32 = 30 * 24 * 60;
+
+/// A policy belongs to one container, regardless of its current drive letter.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ShrinkSchedule {
+    pub path: PathBuf,
+    pub uuid: Uuid,
+    pub after_unmount: bool,
+    pub interval_minutes: Option<u32>,
+    /// UTC seconds since the epoch. Failed or skipped runs never advance this.
+    pub last_shrink: Option<u64>,
+    pub enabled_at: u64,
+}
+impl ShrinkSchedule {
+    pub fn new(uuid: Uuid, path: &Path, now: u64) -> Self {
+        Self {
+            path: path.to_owned(),
+            uuid,
+            after_unmount: false,
+            interval_minutes: None,
+            last_shrink: None,
+            enabled_at: now,
+        }
+    }
+    pub fn matches(&self, uuid: Uuid, path: &Path) -> bool {
+        self.uuid == uuid && same_path(&self.path, path)
+    }
+    pub fn due(&self, now: u64) -> bool {
+        self.interval_minutes.is_some_and(|minutes| {
+            let start = self.enabled_at.max(self.last_shrink.unwrap_or_default());
+            now.saturating_sub(start) >= u64::from(minutes) * 60
+        })
+    }
+}
+fn same_path(a: &Path, b: &Path) -> bool {
+    a == b || a.as_os_str().eq_ignore_ascii_case(b.as_os_str())
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct Configuration {
@@ -27,6 +67,7 @@ pub struct Configuration {
     pub start_with_windows: bool,
     pub appearance: Preferences,
     pub auto_mount: Vec<AutoMount>,
+    pub shrink: Vec<ShrinkSchedule>,
 }
 impl Default for Configuration {
     fn default() -> Self {
@@ -36,10 +77,29 @@ impl Default for Configuration {
             start_with_windows: true,
             appearance: Preferences::default(),
             auto_mount: vec![],
+            shrink: vec![],
         }
     }
 }
 impl Configuration {
+    pub fn shrink_for(&self, uuid: Uuid, path: &Path) -> Option<&ShrinkSchedule> {
+        self.shrink.iter().find(|s| s.matches(uuid, path))
+    }
+    pub fn mark_shrunk(&mut self, uuid: Uuid, path: &Path, now: u64) -> bool {
+        if let Some(item) = self.shrink.iter_mut().find(|s| s.matches(uuid, path)) {
+            item.last_shrink = Some(now);
+            true
+        } else {
+            false
+        }
+    }
+    pub fn update_shrink(&mut self, item: ShrinkSchedule) {
+        self.shrink
+            .retain(|s| s.uuid != item.uuid && !same_path(&s.path, &item.path));
+        if item.after_unmount || item.interval_minutes.is_some() {
+            self.shrink.push(item);
+        }
+    }
     pub fn decoder(&self, id: Uuid) -> &'static str {
         if self
             .gpu_overrides
@@ -57,6 +117,33 @@ impl Configuration {
             (60..=100).contains(&self.appearance.opacity),
             "Invalid appearance opacity"
         );
+        for (i, item) in self.shrink.iter().enumerate() {
+            ensure!(
+                item.path.is_absolute()
+                    && !item.uuid.is_nil()
+                    && item
+                        .path
+                        .extension()
+                        .is_some_and(|e| e.eq_ignore_ascii_case("zdrive")),
+                "A shrink schedule needs an absolute container path and volume UUID."
+            );
+            ensure!(
+                item.after_unmount || item.interval_minutes.is_some(),
+                "Choose a shrink interval or shrink after unmount."
+            );
+            if let Some(minutes) = item.interval_minutes {
+                ensure!(
+                    (SHRINK_MIN_MINUTES..=SHRINK_MAX_MINUTES).contains(&minutes),
+                    "Shrink intervals must be between 30 minutes and 30 days."
+                );
+            }
+            ensure!(
+                !self.shrink[..i]
+                    .iter()
+                    .any(|other| { other.uuid == item.uuid || same_path(&other.path, &item.path) }),
+                "Choose only one shrink schedule per volume."
+            );
+        }
         for (i, item) in self.auto_mount.iter().enumerate() {
             ensure!(
                 item.path.is_absolute()
@@ -273,7 +360,7 @@ impl Slot {
             .join("50LAB ZDrive");
         os::private_dir(&base)?;
         let mut slots = vec![];
-        let mut add = |dir: PathBuf, entry: Option<AutoMount>| -> Result<()> {
+        let slot = |dir: PathBuf, entry: Option<AutoMount>| -> Result<Self> {
             let controller = Controller::with_paths(
                 dir,
                 exe.with_file_name("zd-windows.exe"),
@@ -281,22 +368,22 @@ impl Slot {
             )?;
             let state = controller.initial()?;
             controller.send(state.generation, Request::Decoder(config.clone()));
-            slots.push(Self {
+            Ok(Self {
                 controller,
                 state,
                 entry,
-            });
-            Ok(())
+            })
         };
-        add(base.clone(), None)?;
+        slots.push(slot(base.clone(), None)?);
         for entry in &config.auto_mount {
-            add(
+            slots.push(slot(
                 base.join(format!("managed-{}", entry.uuid)),
                 Some(entry.clone()),
-            )?;
+            )?);
         }
         // An auto-mount may have been disabled while its host was still running.
         let record = format!("session-{}.json", os::session_number()?);
+        let mut managed = std::collections::HashSet::new();
         for item in fs::read_dir(&base)? {
             let item = item?;
             let name = item.file_name();
@@ -312,8 +399,35 @@ impl Slot {
             }
             let path = os::plain_path(&item.path())?;
             if path.join(&record).try_exists()? {
-                add(path, None)?
+                slots.push(slot(path, None)?);
+                managed.insert(id);
             }
+        }
+        // Scheduled offline volumes have no drive letter or automatic mount.
+        // Let a journal or an explicit auto-mount own a matching slot instead.
+        for item in &config.shrink {
+            if managed.contains(&item.uuid)
+                || config
+                    .auto_mount
+                    .iter()
+                    .any(|a| a.uuid == item.uuid || same_path(&a.path, &item.path))
+                || slots.iter().any(|s| {
+                    s.state.session.as_ref().is_some_and(|s| {
+                        s.id.uuid == item.uuid || same_path(&s.id.path, &item.path)
+                    })
+                })
+            {
+                continue;
+            }
+            let mut scheduled = slot(base.join(format!("managed-{}", item.uuid)), None)?;
+            if !scheduled.state.blocked && scheduled.state.session.is_none() {
+                scheduled.controller.send(
+                    scheduled.state.generation,
+                    Request::InspectScheduled(item.path.clone(), item.uuid),
+                );
+                scheduled.state.operation = Some("Checking scheduled volume…".into());
+            }
+            slots.push(scheduled);
         }
         Ok(slots)
     }
@@ -394,6 +508,50 @@ mod tests {
         fs::write(&path, "[broken").unwrap();
         assert!(Configuration::load(&path).is_err());
         assert_eq!(fs::read_to_string(path).unwrap(), "[broken");
+    }
+
+    #[test]
+    fn interval_limits_and_success_survive_restart_without_auto_mount() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("config.toml");
+        let path = dir.path().join("projects.zdrive");
+        let uuid = Uuid::new_v4();
+        let mut c: Configuration = toml::from_str("start_with_windows = false").unwrap();
+        assert!(c.shrink.is_empty());
+        let mut s = ShrinkSchedule::new(uuid, &path, 10);
+        s.after_unmount = true;
+        assert!(!s.due(u64::MAX));
+        for min in [0, 29, 43_201] {
+            s.interval_minutes = Some(min);
+            c.update_shrink(s.clone());
+            assert!(c.validate().is_err());
+        }
+        for min in [30, 43_200] {
+            s.interval_minutes = Some(min);
+            c.update_shrink(s.clone());
+            c.validate().unwrap();
+            assert!(!s.due(9 + u64::from(min) * 60));
+            assert!(s.due(10 + u64::from(min) * 60));
+        }
+        assert!(!c.mark_shrunk(Uuid::new_v4(), &path, 300));
+        assert!(!c.mark_shrunk(uuid, &path.with_file_name("other.zdrive"), 300));
+        assert!(c.mark_shrunk(uuid, &path, 300));
+        c.save(&file).unwrap();
+        let mut restored = Configuration::load(&file).unwrap();
+        assert!(restored.auto_mount.is_empty());
+        assert_eq!(restored, c);
+        assert!(
+            !restored
+                .shrink_for(uuid, &path)
+                .unwrap()
+                .due(10 + 43_200 * 60)
+        );
+        restored.shrink.push(s.clone());
+        assert!(restored.validate().is_err());
+        s.interval_minutes = None;
+        s.after_unmount = false;
+        restored.update_shrink(s);
+        assert!(restored.shrink.is_empty());
     }
 }
 #[test]

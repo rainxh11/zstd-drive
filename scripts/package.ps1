@@ -42,7 +42,7 @@ if($Gui){
 if($Gui){
     $null=New-Item -ItemType Directory "$dst\assets\screenshots"
     [IO.File]::Copy("$PSScriptRoot\..\assets\logo.png","$dst\assets\logo.png")
-    foreach($shot in 'mounted','settings','create','setup'){
+    foreach($shot in 'mounted','settings','create','setup','schedule'){
         [IO.File]::Copy("$PSScriptRoot\..\assets\screenshots\$shot.png","$dst\assets\screenshots\$shot.png")
     }
 }

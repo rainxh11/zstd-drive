@@ -6,6 +6,8 @@ mod install;
 #[allow(dead_code)]
 #[path = "../../desktop/zd-gui/src/native.rs"]
 mod native;
+#[path = "../../desktop/zd-gui/src/scroll.rs"]
+mod scroll;
 #[allow(dead_code)]
 #[path = "../../desktop/zd-gui/src/theme.rs"]
 mod theme;
@@ -16,6 +18,7 @@ use theme::*;
 
 struct Setup {
     focus: FocusHandle,
+    scroll: scroll::ScrollArea,
     path: Entity<input::TextInput>,
     shortcut: bool,
     launch: bool,
@@ -53,6 +56,7 @@ impl Setup {
         });
         Self {
             focus,
+            scroll: Default::default(),
             path: cx
                 .new(|cx| input::TextInput::new(&folder.to_string_lossy(), "Install folder", cx)),
             shortcut: true,
@@ -277,7 +281,6 @@ impl Render for Setup {
                     .flex_1()
                     .min_h_0()
                     .id("body")
-                    .overflow_y_scroll()
                     .p(px(26.))
                     .gap(px(20.))
                     .child(
@@ -312,7 +315,8 @@ impl Render for Setup {
                     )
                     .when(!self.message.is_empty(), |d| {
                         d.child(t.help(self.message.clone()).text_color(rgb(t.warning)))
-                    }),
+                    })
+                    .map(|body| self.scroll.attach(body, t)),
             )
             .child(
                 row()

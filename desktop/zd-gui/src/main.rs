@@ -2,11 +2,19 @@
 #[cfg(windows)]
 mod input;
 #[cfg(windows)]
+mod maintenance;
+#[cfg(windows)]
 mod native;
 #[cfg(windows)]
 mod performance;
 #[cfg(windows)]
 mod popup;
+#[cfg(windows)]
+mod quota;
+#[cfg(windows)]
+mod schedule;
+#[cfg(windows)]
+mod scroll;
 #[cfg(windows)]
 mod theme;
 #[cfg(windows)]
@@ -29,6 +37,7 @@ mod desktop {
     use super::{
         input::{self, TextInput},
         native, popup,
+        scroll::ScrollArea,
         theme::*,
     };
     use gpui::{prelude::*, *};
@@ -64,12 +73,15 @@ mod desktop {
         Letter,
         Level,
         Chunk,
+        Unit,
+        Period,
     }
     #[derive(Debug, Clone, Copy, PartialEq, Eq)]
     pub enum Decision {
         Stop,
         Exit,
         Forget,
+        Shrink,
     }
     #[derive(Debug, Clone, Copy, PartialEq, Eq)]
     pub enum Do {
@@ -98,6 +110,9 @@ mod desktop {
         Rescan,
         TestDisk(char),
         Auto(bool),
+        AfterUnmount,
+        Periodic,
+        RemoveShrink(uuid::Uuid),
         RemoveAuto(usize),
         Switch(usize),
     }
@@ -111,7 +126,7 @@ mod desktop {
         pub bench: offline::Bench,
         pub others: Vec<Slot>,
         pub slot_epoch: u64,
-        pub anchors: [ScrollHandle; 3],
+        pub anchors: [ScrollHandle; 5],
         pub path_width: usize,
         exit_after_save: bool,
         pub state: Snapshot,
@@ -121,18 +136,24 @@ mod desktop {
         pub selector: Option<(Select, usize)>,
         pub path: Entity<TextInput>,
         pub quota: Entity<TextInput>,
+        pub unit: offline::QuotaUnit,
+        pub quota_track: ScrollHandle,
+        pub quota_drag: bool,
+        pub interval: crate::schedule::Picker,
+        pub maintenance: crate::maintenance::Maintenance,
         pub level: u8,
         pub chunk: u16,
         pub letter: String,
         pub focus: FocusHandle,
         pub cancel_focus: FocusHandle,
-        pub scroll: ScrollHandle,
-        pub select_scroll: ScrollHandle,
+        pub scroll: ScrollArea,
+        pub select_scroll: ScrollArea,
+        pub dialog_scroll: ScrollArea,
         pub validation: Option<String>,
         pub narrow: bool,
         pub stacked: bool,
         pub changed: Instant,
-        controller: Controller,
+        pub(crate) controller: Controller,
         instance: native::Instance,
         tray: native::Tray,
         popup: Option<WindowHandle<popup::Popup>>,
@@ -147,11 +168,11 @@ mod desktop {
         pub dragging: bool,
     }
     pub fn run() -> anyhow::Result<()> {
-        let Some(instance) = native::Instance::acquire()? else {
+        let isolated = std::env::args_os().any(|s| s == "--isolated-test");
+        let Some(instance) = native::Instance::acquire(isolated)? else {
             return Ok(());
         };
         let exe = std::env::current_exe()?;
-        let isolated = std::env::args_os().any(|s| s == "--isolated-test");
         let settings = Settings::load(isolated, exe.clone())?;
         let mut slots = Slot::start(&exe, &settings.value)?;
         Slot::auto_start(&mut slots);
@@ -234,6 +255,18 @@ mod desktop {
             let t = Theme::new(state.prefs);
             w.set_background_appearance(t.background());
             tray.update(&state.tooltip(), false);
+            let quota = cx.new(|cx| {
+                let mut input = TextInput::new("2", "Quota value", cx);
+                input.numeric_max = Some(offline::QuotaUnit::MAX);
+                input
+            });
+            cx.observe(&quota, |_, _, cx| cx.notify()).detach();
+            cx.on_blur(&quota.focus_handle(cx), w, |s, w, cx| {
+                if s.quota.read(cx).content.is_empty() {
+                    s.set_quota(1, w, cx);
+                }
+            })
+            .detach();
             Self {
                 controller,
                 instance,
@@ -253,14 +286,20 @@ mod desktop {
                 path_width: 60,
                 exit_after_save: false,
                 path: cx.new(|cx| TextInput::new("", "Container path", cx)),
-                quota: cx.new(|cx| TextInput::new("2GiB", "Logical quota", cx)),
+                quota,
+                unit: Default::default(),
+                quota_track: ScrollHandle::new(),
+                quota_drag: false,
+                interval: crate::schedule::Picker::new(w, cx),
+                maintenance: Default::default(),
                 level: 3,
                 chunk: 64,
                 letter,
                 focus,
                 cancel_focus: cx.focus_handle(),
-                scroll: ScrollHandle::new(),
-                select_scroll: ScrollHandle::new(),
+                scroll: ScrollArea::default(),
+                select_scroll: ScrollArea::default(),
+                dialog_scroll: ScrollArea::default(),
                 validation: None,
                 narrow: false,
                 stacked: false,
@@ -285,6 +324,12 @@ mod desktop {
                 && !self.waiting
                 && !self.picking
                 && !self.bench.busy
+                && !self
+                    .settings
+                    .value
+                    .shrink
+                    .iter()
+                    .any(|s| s.interval_minutes.is_some())
                 && self.other_live().is_none()
             {
                 self.quit(cx);
@@ -362,9 +407,19 @@ mod desktop {
                 self.send_request(Request::Refresh);
             }
         }
-        fn configure(&mut self, next: Configuration) {
+        pub(crate) fn configure(&mut self, next: Configuration) {
+            let old = &self.settings.value;
+            let broadcast = old.shrink != next.shrink
+                || old.gpu_enabled != next.gpu_enabled
+                || old.gpu_overrides != next.gpu_overrides;
             if let Err(e) = self.settings.save(next) {
-                self.validation = Some(e.to_string())
+                self.validation = Some(e.to_string());
+            } else if broadcast {
+                let message = || Request::Decoder(self.settings.value.clone());
+                self.controller.send(self.state.generation, message());
+                for slot in &self.others {
+                    slot.controller.send(slot.state.generation, message());
+                }
             }
         }
         fn restore(&mut self, w: &mut Window) {
@@ -429,6 +484,7 @@ mod desktop {
             let mut others_changed = false;
             for slot in &mut self.others {
                 if slot.poll() {
+                    self.maintenance.completed(&mut self.settings, &slot.state);
                     others_changed = true;
                     cx.notify()
                 }
@@ -451,6 +507,7 @@ mod desktop {
             if style || latest.is_some() || others_changed {
                 let mut appearance = style;
                 if let Some(mut next) = latest {
+                    self.maintenance.completed(&mut self.settings, &next);
                     next.prefs = self.settings.value.appearance;
                     if next.done && self.other_live().is_none() {
                         self.quit(cx);
@@ -481,7 +538,7 @@ mod desktop {
                     {
                         self.page = Page::Volumes;
                         self.validation = None;
-                        self.scroll.set_offset(Point::default());
+                        self.scroll.handle.set_offset(Point::default());
                     }
                     if self.letter.is_empty()
                         || (next.session.is_some() && self.state.session.is_none())
@@ -535,6 +592,10 @@ mod desktop {
                     self.dispatch(action.into(), w, cx)
                 }
             }
+            if !self.waiting && !self.picking && !self.exit_after_save && events & native::END == 0
+            {
+                self.run_due();
+            }
         }
         fn send_request(&mut self, r: Request) {
             if let Request::Visible(v) = r {
@@ -555,12 +616,13 @@ mod desktop {
             self.controller.send(self.state.generation, r)
         }
         fn goto(&mut self, page: Page, w: &mut Window, cx: &mut Context<Self>) {
+            self.quota_drag = false;
             self.page = page;
             if page == Page::Benchmark && self.bench.drives.is_empty() {
                 self.bench.launch(None);
             }
             self.changed = Instant::now();
-            self.scroll.set_offset(Point::default());
+            self.scroll.handle.set_offset(Point::default());
             self.selector = None;
             self.modal = None;
             self.validation = None;
@@ -568,6 +630,10 @@ mod desktop {
         }
         pub fn choices(&self, kind: Select) -> Vec<String> {
             match kind {
+                Select::Period => crate::schedule::Period::labels(),
+                Select::Unit => offline::QuotaUnit::ALL
+                    .map(|unit| format!("{unit:?}"))
+                    .to_vec(),
                 Select::Level => (1..=9).map(|i| i.to_string()).collect(),
                 Select::Chunk => [16, 64, 128, 256]
                     .iter()
@@ -578,6 +644,8 @@ mod desktop {
         }
         pub fn current(&self, kind: Select) -> String {
             match kind {
+                Select::Period => self.interval.unit.label().to_owned(),
+                Select::Unit => format!("{:?}", self.unit),
                 Select::Level => self.level.to_string(),
                 Select::Chunk => format!("{} KiB", self.chunk),
                 Select::Letter => self.letter.clone(),
@@ -655,18 +723,12 @@ mod desktop {
                 w.focus(&self.path.focus_handle(cx), cx);
                 return;
             }
-            match offline::quota(&self.quota.read(cx).content) {
-                Ok(quota) => self.send_request(Request::Create(offline::Create {
-                    path,
-                    quota,
-                    chunk_kib: self.chunk,
-                    level: self.level,
-                })),
-                Err(e) => {
-                    self.validation = Some(e.to_string());
-                    w.focus(&self.quota.focus_handle(cx), cx)
-                }
-            }
+            self.send_request(Request::Create(offline::Create {
+                path,
+                quota: self.unit.bytes(self.quota_value(cx)),
+                chunk_kib: self.chunk,
+                level: self.level,
+            }));
         }
         pub fn dispatch(&mut self, d: Do, w: &mut Window, cx: &mut Context<Self>) {
             use Do::*;
@@ -709,10 +771,11 @@ mod desktop {
                         self.quit(cx)
                     }
                 }
-                Run(a @ (Action::Stop | Action::Exit | Action::Forget)) => {
+                Run(a @ (Action::Stop | Action::Exit | Action::Forget | Action::Shrink)) => {
                     self.modal = Some(match a {
                         Action::Stop => Decision::Stop,
                         Action::Exit => Decision::Exit,
+                        Action::Shrink => Decision::Shrink,
                         _ => Decision::Forget,
                     });
                     w.focus(&self.cancel_focus, cx);
@@ -732,7 +795,12 @@ mod desktop {
                     let decision = self.modal.take();
                     w.focus(&self.focus, cx);
                     if let Some(what) = decision {
-                        if what == Decision::Forget {
+                        if what == Decision::Shrink {
+                            if self.state.reason(Action::Shrink).is_none() {
+                                self.scroll.handle.set_offset(Point::default());
+                                self.send_request(Request::Shrink)
+                            }
+                        } else if what == Decision::Forget {
                             self.send_request(Request::Forget)
                         } else if self.state.reason(Action::Stop).is_none() {
                             self.goto(Page::Active, w, cx);
@@ -792,13 +860,13 @@ mod desktop {
                     } else {
                         next.gpu_enabled = !next.gpu_enabled;
                     }
-                    self.configure(next.clone());
-                    self.controller
-                        .send(self.state.generation, Request::Decoder(next.clone()));
-                    for slot in &self.others {
-                        slot.controller
-                            .send(slot.state.generation, Request::Decoder(next.clone()));
-                    }
+                    self.configure(next);
+                }
+                Periodic | AfterUnmount => self.toggle_schedule(d),
+                RemoveShrink(uuid) => {
+                    let mut next = self.settings.value.clone();
+                    next.shrink.retain(|s| s.uuid != uuid);
+                    self.configure(next);
                 }
                 Disk(letter) => self.bench.chosen = Some(letter),
                 TestDisk(letter) => {
@@ -860,12 +928,14 @@ mod desktop {
                         .position(|x| x == &self.current(kind))
                         .unwrap_or_default();
                     self.selector = Some((kind, i));
-                    self.select_scroll.scroll_to_item(i);
+                    self.select_scroll.handle.scroll_to_item(i);
                     w.focus(&self.focus, cx);
                 }
                 Accept(i) => {
                     if let Some((kind, _)) = self.selector.take() {
                         match kind {
+                            Select::Period => self.set_period(i, w, cx),
+                            Select::Unit => self.unit = offline::QuotaUnit::ALL[i],
                             Select::Level => self.level = i as u8 + 1,
                             Select::Chunk => self.chunk = [16, 64, 128, 256][i],
                             Select::Letter => self.letter = self.choices(kind)[i].clone(),
@@ -894,7 +964,7 @@ mod desktop {
                     _ => return,
                 };
                 self.selector = Some((kind, j));
-                self.select_scroll.scroll_to_item(j);
+                self.select_scroll.handle.scroll_to_item(j);
                 cx.notify();
                 return;
             }

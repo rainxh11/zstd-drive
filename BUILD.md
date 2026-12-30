@@ -12,9 +12,9 @@ cargo build --workspace --locked --release
 .\scripts\package.ps1
 ~~~
 
-For the desktop, build the separate workspace from `desktop` using its pinned toolchain. Pass the release executable to the root script with `-Gui` to include the app, embedded assets and notices. Run `scripts/package-test.ps1 -Archive <zip>` after closing any active desktop instance.
+For the desktop, build the separate workspace from `desktop` using its pinned toolchain. Pass the release executable to the root script with `-Gui` to include the app, embedded assets and notices. Run `scripts/package-test.ps1 -Archive <zip> -Drive Y:` with a free test letter. Test the creation controls with `desktop/quota-test.ps1 -Bin <extracted-folder> -Root <test-folder>`. Run `desktop/shrink-test.ps1 -Bin <extracted-folder> -Root <test-folder> -Drive Y:` with WinFsp and a free drive letter to verify mounted refusal, offline packing, remount integrity and automatic shrink after unmount. Both tests use a disposable profile and a separate instance event.
 
-The portable codec, store, core and recovery tests are also selectable with `cargo test -p zd-codec -p zd-store -p zd-core -p zd-tests`. The Windows platform module owns Win32 calls. Only the mount executable imports WinFsp, using delay loading and the registered DLL. The [v2 binary layout](STORAGE.md) uses address-bound BLAKE3 checksums, an ordered in-memory index and copy-on-write updates. Reads are serialized with mutations, so reclaimed space cannot race an in-progress read. Six synchronous dispatcher threads bound concurrent work, with a separate 64 MiB cap on admitted I/O buffers. The writer queue admits up to seven requests in order, one per dispatcher plus the foreground control loop. The active callback owns the engine while it runs. Compression runs synchronously. The raw mount option changes future writes for baseline comparisons.
+The portable codec, store, core and recovery tests are also selectable with `cargo test -p zd-codec -p zd-store -p zd-core -p zd-tests`. The Windows platform module owns Win32 calls. Only the mount executable imports WinFsp, using delay loading and the registered DLL. The [v2 binary layout](STORAGE.md) uses address-bound BLAKE3 checksums, an ordered in-memory index and copy-on-write updates. Reads are serialized with mutations, so reclaimed space cannot race an in-progress read. Six synchronous dispatcher threads bound concurrent work. The mount host processes large requests in segments of up to 8 MiB. The writer queue admits up to seven requests in order, one per dispatcher plus the foreground control loop. The active callback owns the engine while it runs. Compression runs synchronously. The raw mount option changes future writes for baseline comparisons.
 
 ## Package a Windows release
 
@@ -22,7 +22,7 @@ Use the [GPU build steps](GPU.md) to compile the host, DirectStorage and compute
 
 ~~~powershell
 .\scripts\release.ps1 -Bin $bin -Gui "$base\ui\release\ZstdDrive.exe" -Out "$base\release"
-.\scripts\package-test.ps1 -Archive "$base\release\v0.1.0\ZstdDrive-0.1.0-portable.zip"
+.\scripts\package-test.ps1 -Archive "$base\release\v0.1.1\ZstdDrive-0.1.1-portable.zip"
 ~~~
 
 Match the versions in Cargo.toml and desktop/zd-gui/Cargo.toml. Use the setup feature only to package or test the installer. The release script embeds the verified portable ZIP, tests extraction, checks the no-overwrite behavior and creates a temporary Shell shortcut. Run the setup executable with --verify to repeat this without touching your desktop. Keep the ZIP, installer and checksums together in the GitHub release. Use the portable ZIP digest in bucket/zstd-drive.json.
@@ -63,7 +63,7 @@ The optional direct storage exercise, `capacity.exe text 8192`, streams 8 GiB in
 
 Run `scripts/launch.ps1 -Bin .\target\release` separately to reproduce the known launch failure. It verifies the same executable hash on both filesystems and records the Windows errors for each path type. A failure returns a nonzero exit code after cleanup.
 
-The metadata trial requires the debug host and reports bytes written and successful syncs on the container handle. The separate group benchmark measures already available direct-engine requests. The mounted drive keeps one commit per write callback.
+The metadata trial requires the debug host and reports bytes written and successful syncs on the container handle. The separate group benchmark measures already available direct-engine requests. For writes larger than 8 MiB, each completed segment has a separate commit. A failed later segment can leave a committed prefix.
 
 The debug supervisor arms named faults only in newly created test hosts. It verifies a successful Win32 flush before each kill, waits for the exact child to pause and checks the stopped fixture in a fresh process. On a failure, retain the run ID, event log, container file. The release package omits this machinery. The scratch script runs only the hash-checked copy staged to NTFS. The benchmark builds the installed passthrough sample and uses a process-local test harness.
 

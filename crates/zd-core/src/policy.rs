@@ -361,7 +361,7 @@ impl Engine {
             if n.orphan || p.class(self.db(), k.0)? == -3 {
                 continue;
             }
-            require_space(&self.store.path, 10 << 20)?;
+            require_volume_space(&self.store.path, 10 << 20)?;
             let Some(old) = self.db().frame(&self.store.volume, k.0, k.1)? else {
                 continue;
             };
@@ -401,7 +401,7 @@ impl Engine {
         }
         let extra = new.payload.len().next_multiple_of(512) as u64;
         let saved = job.old.payload.len().next_multiple_of(512) as u64 - extra;
-        self.change(extra, |_, b, _, _, _| {
+        self.change(|_, b, _, _, _| {
             b.write(id, i, Some(new));
             Ok(())
         })?;

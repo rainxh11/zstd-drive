@@ -9,9 +9,11 @@ use std::{
     time::{SystemTime, UNIX_EPOCH},
 };
 use uuid::Uuid;
+mod capacity;
 mod check;
 mod disk;
 pub mod names;
+pub use capacity::*;
 pub use check::*;
 use disk::*;
 pub const ROOT: NodeId = NodeId(1);
@@ -97,6 +99,8 @@ fn acquire(path: &Path, create: bool, write: bool) -> Result<File> {
     file.try_lock().map_err(|_| StoreError::Busy)?;
     Ok(file)
 }
+/// Budget for unattended test jobs, benchmarks and bulk exports. This is
+/// deliberately stricter than normal, incrementally committed volume writes.
 pub fn space(path: &Path) -> Result<(u64, u64)> {
     let free = fs2::available_space(path)?;
     let reserve = (10u64 << 30).max(fs2::total_space(path)?.div_ceil(20));
@@ -360,7 +364,7 @@ impl Store {
         if !volume.valid() {
             return Err(Invalid);
         }
-        require_space(
+        require_volume_space(
             std::path::absolute(path)?.parent().ok_or(Invalid)?,
             16 << 20,
         )?;

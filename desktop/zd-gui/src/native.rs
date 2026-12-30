@@ -23,8 +23,12 @@ pub fn hwnd(window: &gpui::Window) -> HWND {
 
 pub struct Instance(OwnedHandle);
 impl Instance {
-    pub fn acquire() -> Result<Option<Self>> {
-        let name = wide(format!(r"Local\50LAB-ZDrive-{}", zd_platform::sid_text()?));
+    pub fn acquire(isolated: bool) -> Result<Option<Self>> {
+        let suffix = if isolated { "-isolated" } else { "" };
+        let name = wide(format!(
+            r"Local\50LAB-ZDrive-{}{suffix}",
+            zd_platform::sid_text()?
+        ));
         let mut sd = zd_platform::descriptor(false)?;
         let sa = windows_sys::Win32::Security::SECURITY_ATTRIBUTES {
             nLength: size_of::<windows_sys::Win32::Security::SECURITY_ATTRIBUTES>() as u32,

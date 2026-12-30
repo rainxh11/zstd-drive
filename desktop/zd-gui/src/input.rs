@@ -28,6 +28,7 @@ pub struct TextInput {
     menu: Option<EditMenu>,
     focus_handle: FocusHandle,
     pub content: SharedString,
+    pub numeric_max: Option<u16>,
     placeholder: SharedString,
     selected_range: Range<usize>,
     selection_reversed: bool,
@@ -335,10 +336,29 @@ impl EntityInputHandler for TextInput {
             .or(self.marked_range.clone())
             .unwrap_or(self.selected_range.clone());
 
-        self.content =
-            (self.content[0..range.start].to_owned() + new_text + &self.content[range.end..])
-                .into();
-        self.selected_range = range.start + new_text.len()..range.start + new_text.len();
+        let mut next =
+            self.content[..range.start].to_owned() + new_text + &self.content[range.end..];
+        let mut caret = range.start + new_text.len();
+        if let Some(max) = self.numeric_max
+            && !next.is_empty()
+        {
+            if !next.bytes().all(|b| b.is_ascii_digit()) {
+                return;
+            }
+            let digits = next.trim_start_matches('0');
+            let number = if digits.is_empty() {
+                1
+            } else {
+                digits.parse::<u16>().unwrap_or(max).clamp(1, max)
+            };
+            let normalized = number.to_string();
+            if next != normalized {
+                next = normalized;
+                caret = next.len();
+            }
+        }
+        self.content = next.into();
+        self.selected_range = caret..caret;
         self.selection_reversed = false;
         self.marked_range.take();
         window.notify_text_input_changed(&self.focus_handle);
@@ -353,6 +373,9 @@ impl EntityInputHandler for TextInput {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        if self.numeric_max.is_some() {
+            return self.replace_text_in_range(range_utf16, new_text, window, cx);
+        }
         let range = range_utf16
             .as_ref()
             .map(|range_utf16| self.range_from_utf16(range_utf16))
@@ -680,6 +703,7 @@ impl TextInput {
             menu: None,
             focus_handle: cx.focus_handle(),
             content: value.to_owned().into(),
+            numeric_max: None,
             placeholder: label.into(),
             selected_range: value.len()..value.len(),
             selection_reversed: false,

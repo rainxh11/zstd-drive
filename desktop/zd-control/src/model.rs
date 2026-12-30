@@ -361,6 +361,7 @@ pub enum Action {
     ChooseDrive,
     Mount,
     Check,
+    Shrink,
     Export,
     Inspect,
     OpenDrive,
@@ -383,6 +384,8 @@ pub struct Snapshot {
     pub selected: Option<Volume>,
     pub session: Option<Session>,
     pub operation: Option<String>,
+    pub shrink_progress: Option<u8>,
+    pub last_shrink: Option<(Uuid, PathBuf, u64)>,
     pub report: Option<Report>,
     pub manifest: Option<PathBuf>,
     pub notice: Option<String>,
@@ -428,14 +431,24 @@ impl Snapshot {
         if a == OpenDrive && !live.is_some_and(Session::can_open) {
             return Some("Check the storage error first.");
         }
+        if a == Shrink {
+            if live.is_some() || self.blocked {
+                return Some("Unmount the volume before shrinking it.");
+            }
+            if self.selected.as_ref().is_some_and(|v| !v.info.clean) {
+                return Some("A clean unmount is required before shrinking.");
+            }
+        }
         if a == Mount && live.is_some() {
             return Some("Unmount the active drive first.");
         }
         if a == Mount && self.runtime_issue.is_some() {
             return Some("Check the runtime and packaged host.");
         }
-        if matches!(a, ChooseDrive | Mount | Check | Export | Inspect | Recovery)
-            && self.selected.is_none()
+        if matches!(
+            a,
+            ChooseDrive | Mount | Check | Shrink | Export | Inspect | Recovery
+        ) && self.selected.is_none()
         {
             return Some("Open a closed container first.");
         }

@@ -177,7 +177,7 @@ impl Engine {
             data,
             constrained,
         };
-        let (len, usage) = self.change(data.len() as u64, |c, batch, v, h, t| {
+        let (len, usage) = self.change(|c, batch, v, h, t| {
             apply_write(&policy, c, batch, v, h, t, raw, used, request)
         })?;
         self.used = usage;
@@ -207,7 +207,7 @@ impl Engine {
         let raw = self.raw;
         let policy = self.policy.clone();
         let mut used = self.used;
-        let counts = self.change(total as u64, |c, batch, v, h, t| {
+        let counts = self.change(|c, batch, v, h, t| {
             let mut counts = Vec::with_capacity(requests.len());
             for &request in requests {
                 let (n, after) = apply_write(&policy, c, batch, v, h, t, raw, used, request)?;
@@ -228,7 +228,7 @@ impl Engine {
         let usage = self.resize_usage(n.eof, new)?;
         let raw = self.raw;
         let policy = self.policy.clone();
-        self.change(self.store.volume.chunk as u64, |c, batch, v, h, t| {
+        self.change(|c, batch, v, h, t| {
             if n.eof > new {
                 let size = v.chunk as u64;
                 h.hit(Point::BeforeChunk)?;

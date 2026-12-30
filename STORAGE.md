@@ -18,7 +18,15 @@ Only the logical capacity is set up front. A new drive uses space for its header
 
 A replacement, truncation or final close after unlink retires old extents. After the replacement root is durable, the allocator merges neighbors and releases complete 64 KiB ranges through NTFS sparse controls. A free tail can shorten the backing file. Explorer **Size on disk** measures reclaimed space. Explorer **Size** can stay high while a later live block exists. Small gaps remain reusable and mixed blocks can keep a full allocation unit alive. Reclamation does not securely erase bytes. Copying a sparse file with an unaware tool can temporarily expand it. A validated writable mount restores sparseness and clears unreachable ranges.
 
-The default logical quota is 2 GiB. Each mutation checks the backing volume reserve of at least 10 GiB or 5 percent, whichever is larger, plus operation headroom. Data and index updates need temporary space even on a nearly full drive. Free host space before retrying. There is no automatic growth beyond the selected capacity.
+The default logical quota is 2 GiB. For normal writes, leave 1 GiB free on the backing disk, plus 128 MiB for rewriting the index and 8 MiB for a transaction. Explorer and the app show the smaller of the unused logical quota and the estimated space for whole uncompressed chunks. The estimate allows 512 bytes of metadata per chunk. When writing, we check the encoded batch before committing it. Compressible data can therefore leave more room for subsequent writes. Bulk benchmarks and exports use a separate safety margin.
+
+Free space on the backing drive if writes fail. Increasing the logical quota alone cannot create physical storage. To use a newer host with an existing format 2 container, unmount it, exit the old app, update and reopen it. No conversion is needed.
+
+### Offline shrink
+
+Shrink takes the mount lock, verifies the owner and UUID, and requires a clean volume. It verifies the chunks before moving anything. For a fragmented file, it copies the live encoded chunks to a disjoint range, reads them back and publishes a new index. Only then can it release the old ranges and pack the verified data back at the front. Each pass uses the normal durable root switch. An interruption can leave a longer sparse file. Preserve a copy, run a full check and retry shrink on a healthy volume.
+
+Budget temporary space for the live compressed payload rounded up per chunk to 512 bytes, about 139 MiB for metadata and transaction headroom, and the 1 GiB host reserve. The completed file still includes headers, alignment padding and an index. Shrinking preserves the UUID, logical quota and chunk encoding. It cannot guarantee a reduction in allocated bytes.
 
 ## File layout and commit order
 

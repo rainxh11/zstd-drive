@@ -9,6 +9,9 @@ pub struct Report {
 }
 impl Store {
     pub fn check(&self, full: bool) -> Result<Report> {
+        self.check_progress(full, |_| {})
+    }
+    pub(crate) fn check_progress(&self, full: bool, mut done: impl FnMut(usize)) -> Result<Report> {
         let db = &self.db;
         let mut logical = 0u64;
         let mut orphans = 0;
@@ -65,7 +68,7 @@ impl Store {
             return Err(bad());
         }
         let size = self.volume.chunk as u64;
-        for (&(id, i), b) in &db.chunks {
+        for (index, (&(id, i), b)) in db.chunks.iter().enumerate() {
             let n = db.nodes.get(&id).ok_or_else(bad)?;
             if i >= n.eof.div_ceil(size)
                 || b.extent.len as u64 > size
@@ -80,6 +83,7 @@ impl Store {
                 if data[used..].iter().any(|&x| x != 0) || data.iter().all(|&x| x == 0) {
                     return Err(Damage(id.0, i));
                 }
+                done(index + 1);
             }
         }
         Ok(Report {

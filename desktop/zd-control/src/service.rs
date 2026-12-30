@@ -12,7 +12,7 @@ use std::{
         atomic::{AtomicBool, Ordering::Relaxed},
         mpsc::{self, Receiver, Sender},
     },
-    time::{Duration, Instant, SystemTime},
+    time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
 use uuid::Uuid;
 use zd_platform as os;
@@ -22,7 +22,10 @@ pub enum Request {
     Decoder(crate::Configuration),
     Create(Create),
     Inspect(PathBuf),
+    InspectScheduled(PathBuf, Uuid),
+    Due(PathBuf, Uuid),
     Check,
+    Shrink,
     Export(PathBuf),
     Mount(String),
     Open,
@@ -37,8 +40,9 @@ impl Request {
     fn action(&self) -> Option<Action> {
         Some(match self {
             Self::Create(_) => Action::New,
-            Self::Inspect(_) => Action::OpenContainer,
+            Self::Inspect(_) | Self::InspectScheduled(..) => Action::OpenContainer,
             Self::Check => Action::Check,
+            Self::Shrink => Action::Shrink,
             Self::Export(_) => Action::Export,
             Self::Mount(_) => Action::Mount,
             Self::Open => Action::OpenDrive,
@@ -51,11 +55,13 @@ impl Request {
 enum Outcome {
     Selected(Volume),
     Checked(Report),
+    Shrunk(ShrinkResult, Uuid, PathBuf),
     Exported(u64),
 }
 enum Event {
     User(u64, Request),
     Finished(u64, Result<Outcome>),
+    Shrinking(u64, u8),
 }
 pub struct Controller {
     tx: Sender<Event>,
@@ -105,6 +111,8 @@ impl Controller {
             backoff: 100,
             record: PathBuf::new(),
             operation: 0,
+            exit_after_shrink: false,
+            pending_shrink: None,
             diagnostic: None,
         };
         std::thread::Builder::new()
@@ -171,6 +179,8 @@ struct Worker {
     next: Instant,
     backoff: u64,
     operation: u64,
+    exit_after_shrink: bool,
+    pending_shrink: Option<(PathBuf, Uuid, bool)>,
     diagnostic: Option<PathBuf>,
 }
 impl Worker {
@@ -220,6 +230,15 @@ impl Worker {
                 if let Err(e) = self.handle(event) {
                     self.state.error = Some(format!("{e:#}"))
                 }
+                if self.state.operation.is_none()
+                    && let Some((path, uuid, exit)) = self.pending_shrink.take()
+                {
+                    if let Err(err) = self.start_offline(Request::Shrink, Some((path, uuid))) {
+                        self.state.error = Some(format!("{err:#}"));
+                    } else {
+                        self.exit_after_shrink = exit;
+                    }
+                }
                 self.publish();
             }
             if self.state.session.is_some()
@@ -236,12 +255,20 @@ impl Worker {
     }
     fn handle(&mut self, event: Event) -> Result<()> {
         let (generation, request) = match event {
+            Event::Shrinking(id, percent) => {
+                if self.operation == id && self.state.operation.is_some() {
+                    self.state.shrink_progress = Some(percent);
+                }
+                return Ok(());
+            }
             Event::Finished(n, result) => {
                 if n != self.operation || self.state.operation.is_none() {
                     return Ok(());
                 }
                 self.state.operation = None;
+                self.state.shrink_progress = None;
                 self.state.generation += 1;
+                let exit = std::mem::take(&mut self.exit_after_shrink);
                 match result? {
                     Outcome::Selected(v) => {
                         self.state.selected = Some(v);
@@ -251,6 +278,23 @@ impl Worker {
                         if self.state.letter.is_empty() {
                             self.state.letter = suggest()
                         }
+                    }
+                    Outcome::Shrunk(result, uuid, path) => {
+                        let now = SystemTime::now()
+                            .duration_since(UNIX_EPOCH)
+                            .unwrap_or_default()
+                            .as_secs();
+                        self.config.mark_shrunk(uuid, &path, now);
+                        self.state.last_shrink = Some((uuid, path, now));
+                        self.state.done = exit;
+                        self.state.shrink_progress = Some(100);
+                        let reclaimed = result.before.saturating_sub(result.allocated);
+                        self.state.notice = Some(format!(
+                            "{} reclaimed on disk · File size {} → {} · Quota unchanged",
+                            bytes(reclaimed),
+                            bytes(result.old_length),
+                            bytes(result.length)
+                        ));
                     }
                     Outcome::Checked(report) => self.state.report = Some(report),
                     Outcome::Exported(count) => {
@@ -263,9 +307,13 @@ impl Worker {
         };
         match request {
             Request::Decoder(config) => {
+                if self.config.gpu_enabled != config.gpu_enabled
+                    || self.config.gpu_overrides != config.gpu_overrides
+                {
+                    self.apply_decoder = true;
+                    self.next = Instant::now();
+                }
                 self.config = config;
-                self.apply_decoder = true;
-                self.next = Instant::now();
                 return Ok(());
             }
             Request::Visible(v) => {
@@ -301,12 +349,29 @@ impl Worker {
         if generation != self.state.generation {
             return Ok(());
         }
+        if let Request::Due(path, uuid) = &request {
+            let now = SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .unwrap_or_default()
+                .as_secs();
+            if self.state.session.is_some()
+                || self.state.blocked
+                || self.state.operation.is_some()
+                || !self
+                    .config
+                    .shrink_for(*uuid, path)
+                    .is_some_and(|item| item.due(now))
+            {
+                return Ok(());
+            }
+        }
         if let Some(reason) = request.action().and_then(|a| self.state.reason(a)) {
             anyhow::bail!("{reason}")
         }
         self.state.generation += 1;
         self.state.error = None;
         self.state.notice = None;
+        self.state.shrink_progress = None;
         match request {
             Request::Auto(entry) => {
                 ensure!(
@@ -327,6 +392,7 @@ impl Worker {
                 self.state.selected = Some(v);
                 self.mount(&drive)
             }
+            Request::Due(path, uuid) => self.start_offline(Request::Shrink, Some((path, uuid))),
             Request::Mount(d) => self.mount(&d),
             Request::Open => self.control(false, false),
             Request::Stop(exit) => self.control(true, exit),
@@ -356,12 +422,21 @@ impl Worker {
     }
 
     fn offline(&mut self, request: Request) -> Result<()> {
-        let selected = self.state.selected.clone();
+        let target = self
+            .state
+            .selected
+            .as_ref()
+            .map(|v| (v.path.clone(), v.info.uuid));
+        self.start_offline(request, target)
+    }
+    fn start_offline(&mut self, request: Request, selected: Option<(PathBuf, Uuid)>) -> Result<()> {
         let cli = self.cli.clone();
         let manifest = self.dir.join(format!("export-{}.jsonl", Uuid::new_v4()));
+        let shrinking = matches!(&request, Request::Shrink);
         let label = match &request {
             Request::Create(_) => "Creating volume…",
-            Request::Inspect(_) => "Inspecting volume…",
+            Request::Inspect(_) | Request::InspectScheduled(..) => "Inspecting volume…",
+            Request::Shrink => "Shrinking volume…",
             Request::Check => {
                 self.state.report = None;
                 "Checking volume…"
@@ -379,27 +454,53 @@ impl Worker {
         let tx = self.tx.clone();
         self.operation += 1;
         let id = self.operation;
-        std::thread::Builder::new().name("zdrive-offline".into()).spawn(move||{
-            let result=(||{
-                compatible(&cli)?;
-                match request {
-                    Request::Create(spec)=>Ok(Outcome::Selected(create(&cli,spec)?)),
-                    Request::Inspect(path)=>Ok(Outcome::Selected(inspect(&cli,&path)?)),
-                    _=>{
-                        let v=selected.context("No closed volume selected.")?;
-                        let current=inspect(&cli,&v.path)?;
-                        ensure!(current.info.uuid==v.info.uuid,"Container changed. Inspect it again.");
-                        match request {
-                            Request::Check=>Ok(Outcome::Checked(check(&cli,&v.path)?)),
-                            Request::Export(to)=>Ok(Outcome::Exported(export(&cli,&v.path,&to,&manifest)
-                                .context("Export incomplete. Keep any partial files and manifest. Retry to a fresh folder.")?)),
-                            _=>unreachable!(),
+        let execute = move || -> Result<Outcome> {
+            compatible(&cli)?;
+            match request {
+                Request::Create(spec) => Ok(Outcome::Selected(create(&cli, spec)?)),
+                Request::Inspect(path) => Ok(Outcome::Selected(inspect(&cli, &path)?)),
+                Request::InspectScheduled(path, uuid) => {
+                    let volume = inspect(&cli, &path)?;
+                    ensure!(
+                        volume.info.uuid == uuid,
+                        "Scheduled volume has changed. Inspect it again."
+                    );
+                    Ok(Outcome::Selected(volume))
+                }
+                _ => {
+                    let (path, uuid) = selected.context("No closed volume selected.")?;
+                    let current = inspect(&cli, &path)?;
+                    ensure!(
+                        current.info.uuid == uuid,
+                        "Container changed. Inspect it again."
+                    );
+                    match request {
+                        Request::Shrink => {
+                            let result = shrink(&cli, &current, |pct| {
+                                let _ = tx.send(Event::Shrinking(id, pct));
+                            })?;
+                            Ok(Outcome::Shrunk(result, current.info.uuid, current.path))
                         }
+                        Request::Check => Ok(Outcome::Checked(check(&cli, &path)?)),
+                        Request::Export(to) => {
+                            let message = "Export incomplete. Keep any partial files and manifest. Retry to a fresh folder.";
+                            let count = export(&cli, &path, &to, &manifest).context(message)?;
+                            Ok(Outcome::Exported(count))
+                        }
+                        _ => unreachable!(),
                     }
                 }
-            })();
-            let _=tx.send(Event::Finished(id,result));
-        })?;
+            }
+        };
+        let finished = self.tx.clone();
+        std::thread::Builder::new()
+            .name("zdrive-offline".into())
+            .spawn(move || {
+                let _ = finished.send(Event::Finished(id, execute()));
+            })?;
+        if shrinking {
+            self.state.shrink_progress = Some(0);
+        }
         self.state.operation = Some(label.into());
         Ok(())
     }
@@ -631,12 +732,21 @@ impl Worker {
                 ));
             }
         }
+        let now = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_secs();
+        let shrink = matches!(closure, Closure::Exit | Closure::Offline)
+            && self
+                .config
+                .shrink_for(s.id.uuid, &s.id.path)
+                .is_some_and(|entry| entry.after_unmount || entry.due(now));
         if self.state.selected.is_none()
             && let Some(mut info) = s.info
         {
             info.clean = matches!(closure, Closure::Exit | Closure::Offline);
             self.state.selected = Some(Volume {
-                path: s.id.path,
+                path: s.id.path.clone(),
                 info,
             });
         } else if self.state.selected.is_none() {
@@ -649,6 +759,19 @@ impl Worker {
             self.state.done = false;
             self.state.blocked = true;
             return Err(e.into());
+        }
+        if shrink {
+            let exit = std::mem::take(&mut self.state.done);
+            // A different closed file may be selected alongside the active mount.
+            // Bind the job to the session that actually exited, never that selection.
+            if self.state.operation.is_some() {
+                self.pending_shrink = Some((s.id.path, s.id.uuid, exit));
+                return Ok(());
+            }
+            self.state.notice = None;
+            self.state.shrink_progress = None;
+            self.start_offline(Request::Shrink, Some((s.id.path, s.id.uuid)))?;
+            self.exit_after_shrink = exit;
         }
         Ok(())
     }

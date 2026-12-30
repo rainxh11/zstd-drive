@@ -262,7 +262,7 @@ impl Desktop {
         }
         rail
     }
-    fn selector(&self, kind: Select, cx: &mut Context<Self>) -> Stateful<Div> {
+    pub(crate) fn selector(&self, kind: Select, cx: &mut Context<Self>) -> Stateful<Div> {
         let name = self.current(kind);
         let expanded = self.selector.is_some_and(|(k, _)| k == kind);
         let weak = cx.weak_entity();
@@ -310,8 +310,8 @@ impl Desktop {
         col().gap(px(12.)).child(t.title("New volume"))
             .child("Container path").child(row().child(self.field(&self.path)).child(self.button("Browse…",Do::Browse,false,cx)))
             .child(t.help("Choose a fixed local NTFS disk. Use a new folder or one private to your account. Existing files are never overwritten."))
-            .child(row().flex_wrap().child("Logical quota").child(self.field(&self.quota)))
-            .child(t.help("Use bytes, KiB, MiB or GiB. Logical capacity reserves no disk space."))
+            .child(col().gap(px(4.)).child("Logical quota").child(self.quota_controls(cx))
+                .child(t.help("1–1,024 per unit · 1 GB = 1,024 MB. Capacity reserves no disk space.")))
             .child(row().flex_wrap().justify_between().child("Chunk size").child(self.selector(Select::Chunk,cx)))
             .child(row().flex_wrap().justify_between().child("Compression level").child(self.selector(Select::Level,cx)))
             .child(self.actions().child(self.button("Create volume",Do::Create,true,cx)))
@@ -383,6 +383,7 @@ impl Desktop {
             self.actions()
                 .child(self.selector(Select::Letter, cx))
                 .child(self.button("Mount", A::Mount, true, cx))
+                .child(self.button("Shrink…", A::Shrink, false, cx))
                 .child(self.button("Check volume…", A::Recovery, false, cx))
                 .child(self.button("Open container…", A::OpenContainer, false, cx)),
         )
@@ -398,6 +399,7 @@ impl Desktop {
                 cx,
             ),
         )
+        .child(self.shrink_controls(info.uuid, &v.path, cx))
         .child(self.gpu_volume(info.uuid, &v.path, cx))
         .child(self.warning())
     }
@@ -520,6 +522,12 @@ impl Desktop {
             );
         }
         d.child(metrics)
+            .when(v.available < v.quota.saturating_sub(v.logical), |d| {
+                d.child(t.help(format!(
+                    "Writes are limited by the backing disk ({} free before reserves).",
+                    bytes(v.host_free)
+                )))
+            })
     }
     fn active(&self, cx: &mut Context<Self>) -> Div {
         let t = self.t;
@@ -620,6 +628,9 @@ impl Desktop {
                 )
             })
             .child(self.throughput(s))
+            .when(s.verified(), |d| {
+                d.child(self.shrink_controls(s.id.uuid, &s.id.path, cx))
+            })
             .child(self.gpu_volume(s.id.uuid, &s.id.path, cx))
             .child(self.warning())
     }
@@ -794,7 +805,8 @@ impl Desktop {
                     .child(self.button("Remove", Do::RemoveAuto(i), false, cx)),
             );
         }
-        col().gap(px(14.)).child(t.title("Settings")).child(self.gpu_default(cx)).child(startup).child("Appearance")
+        col().gap(px(14.)).child(t.title("Settings")).child(self.gpu_default(cx)).child(startup)
+            .when(!config.shrink.is_empty(),|d|d.child(self.saved_schedules(cx))).child("Appearance")
             .child(t.panel().child(self.kv("Acrylic opacity",format!("{}%",p.opacity))).child(slider)
                 .child(self.toggle("Reduce transparency",p.reduce_transparency,Do::Transparency,cx))
                 .child(self.toggle("Reduce motion",p.reduce_motion,Do::Motion,cx)))
@@ -803,6 +815,11 @@ impl Desktop {
     }
     fn modal_view(&self, what: Decision, cx: &mut Context<Self>) -> Div {
         let (title,msg,cancel,confirm)=match (what,&self.state.session){
+            (Decision::Shrink,None)=>{
+                let Some(volume)=&self.state.selected else {return div()};
+                (format!("Shrink {}?",filename(&volume.path)), "Pack live data and return unused space to the backing disk. Your files and quota stay the same. Keep the volume unmounted. You may need temporary space for one copy of the stored data.".into(),"Cancel","Shrink volume".into())
+            }
+            (Decision::Shrink,Some(_))=>return div(),
             (Decision::Forget,_)=>("Set aside the saved session?".into(),"Only the controller record will be archived. No host will be stopped. Verify any previous drive separately.".into(),"Cancel","Set aside record".into()),
             (decision,Some(s))=>{
                 let drive=&s.id.drive;
@@ -825,7 +842,6 @@ impl Desktop {
                     .role(Role::Dialog)
                     .aria_label(title.clone())
                     .max_h_full()
-                    .overflow_y_scroll()
                     .w_full()
                     .max_w(px(420.))
                     .p(px(20.))
@@ -838,7 +854,8 @@ impl Desktop {
                         self.actions()
                             .child(self.button(cancel, Do::Cancel, false, cx))
                             .child(self.button(&confirm, Do::Confirm, true, cx)),
-                    ),
+                    )
+                    .map(|view| self.dialog_scroll.attach(view, t)),
             )
     }
     fn list(&self, kind: Select, cursor: usize, cx: &mut Context<Self>) -> Deferred {
@@ -848,8 +865,6 @@ impl Desktop {
         let mut list = col()
             .id("options")
             .role(Role::ListBox)
-            .track_scroll(&self.select_scroll)
-            .overflow_y_scroll()
             .w(anchor.size.width.max(px(118. * t.scale)))
             .max_h(px(226.))
             .p(px(6.))
@@ -885,7 +900,7 @@ impl Desktop {
                 .attach(anchor, Anchor::BottomLeft)
                 .offset(point(px(0.), px(4.)))
                 .snap_to_window_with_margin(px(8.))
-                .child(list),
+                .child(self.select_scroll.attach(list, t)),
         )
         .with_priority(3)
     }
@@ -926,7 +941,43 @@ impl Desktop {
         if let Some(msg) = &self.settings.error {
             body = body.child(t.help(msg.clone()).bg(rgb(t.card)).text_color(rgb(t.error)))
         }
-        if let Some(op) = &self.state.operation {
+        if let Some(percent) = self.state.shrink_progress {
+            let stage = match percent {
+                0..=32 => "Checking data",
+                33..=65 => "Packing live data",
+                66..=99 => "Reclaiming space",
+                _ => "Shrink complete",
+            };
+            body = body.child(
+                t.panel()
+                    .child(
+                        row()
+                            .justify_between()
+                            .child(stage)
+                            .child(t.data(format!("{percent}%")).text_color(rgb(t.accent))),
+                    )
+                    .child(
+                        div()
+                            .id("shrink-progress")
+                            .role(Role::ProgressIndicator)
+                            .aria_label(format!("{stage} · {percent}%"))
+                            .aria_numeric_value(f64::from(percent))
+                            .aria_min_numeric_value(0.)
+                            .aria_max_numeric_value(100.)
+                            .h(px(6.))
+                            .w_full()
+                            .rounded_full()
+                            .bg(rgb(t.edge))
+                            .child(
+                                div()
+                                    .h_full()
+                                    .w(relative(f32::from(percent) / 100.))
+                                    .rounded_full()
+                                    .bg(rgb(t.accent)),
+                            ),
+                    ),
+            );
+        } else if let Some(op) = &self.state.operation {
             body = body.child(
                 div()
                     .id("operation")
@@ -968,6 +1019,7 @@ impl Desktop {
 }
 impl Render for Desktop {
     fn render(&mut self, w: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        self.prepare_interval(w, cx);
         let t = self.t;
         let width = f32::from(w.viewport_size().width);
         self.narrow = width < WINDOW_COMPACTBELOW || t.scale > 1.3;
@@ -1003,8 +1055,6 @@ impl Render for Desktop {
         }
         let body = col()
             .id("body")
-            .overflow_y_scroll()
-            .track_scroll(&self.scroll)
             .flex_1()
             .min_h_0()
             .p(px(if self.narrow { 16. } else { WINDOW_INSET }))
@@ -1017,7 +1067,7 @@ impl Render for Desktop {
             .bg(tint(t.bg, t.alpha))
             .child(self.caption(cx))
             .when(self.narrow, |d| d.child(self.nav(cx)))
-            .child(body);
+            .child(self.scroll.attach(body, t));
         root.flex_row()
             .when(!self.narrow, |d| d.child(self.nav(cx)))
             .child(content)
