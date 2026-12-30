@@ -1,6 +1,7 @@
 param([Parameter(Mandatory)][string]$Destination,[Parameter(Mandatory)][string]$Root)
 $ErrorActionPreference='Stop'
 . "$PSScriptRoot\..\scripts\host-path.ps1"
+. "$PSScriptRoot\exit-test-app.ps1"
 $dest=(Resolve-Path -LiteralPath $Destination).Path
 $work=Join-Path (Resolve-Path -LiteralPath $Root).Path ("desktop-"+[guid]::NewGuid())
 Assert-HostPath $work 32MB
@@ -23,7 +24,7 @@ try {
         $proc.Refresh()
         if($proc.HasExited){throw "Desktop exited before startup. Check for an existing controller."}
         if($timeout.Elapsed.TotalSeconds -gt 20){throw 'Timed out waiting for the desktop'}
-    } until ($proc.MainWindowHandle -and (Test-Path -LiteralPath "$work\50LAB ZDrive"))
+    } until ($proc.MainWindowHandle -ne [IntPtr]::Zero -and (Test-Path -LiteralPath "$work\50LAB ZDrive"))
     do {
         $proc.Refresh()
         if($proc.HasExited){throw 'Desktop closed before welcome controls appeared'}
@@ -39,7 +40,7 @@ try {
     $proc.Refresh()
     if($proc.HasExited){throw 'Original controller lost'}
 } finally {
-    if(!$proc.HasExited -and (!$proc.CloseMainWindow() -or !$proc.WaitForExit(8000))){throw 'Could not close packaged desktop normally'}
+    Exit-TestDesktop $proc
 }
 if($proc.ExitCode -ne 0){throw "Desktop failed with exit code $($proc.ExitCode)"}
 if(Get-ChildItem -LiteralPath "$work\50LAB ZDrive" -File){throw 'Idle desktop persisted unexpected state'}

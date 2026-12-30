@@ -65,6 +65,12 @@ enum Cmd {
         #[arg(long)]
         uuid: Option<String>,
     },
+    /// Permanently delete an unmounted container with the specified volume UUID.
+    Delete {
+        path: PathBuf,
+        #[arg(long)]
+        uuid: uuid::Uuid,
+    },
     /// Pack live data and reclaim holes in a clean, unmounted volume.
     Shrink {
         path: PathBuf,
@@ -179,6 +185,7 @@ fn export(s: &z::Store, to: &Path) -> Result<()> {
 fn online(cmd: Cmd) -> Result<()> {
     use zd_platform as os;
     match cmd {
+        Cmd::Delete { path, uuid } => z::Store::delete(&path, uuid)?,
         Cmd::Shrink { path, uuid } => {
             let path = os::backing(&path, false)?;
             let before = os::allocated(&path)?;

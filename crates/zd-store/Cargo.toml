@@ -13,4 +13,5 @@ uuid={version="1",features=["v4","serde"]}
 serde.workspace=true
 fs2="0.4"
 [target.'cfg(windows)'.dependencies]
+anyhow.workspace=true
 zd-platform={path="../zd-platform"}

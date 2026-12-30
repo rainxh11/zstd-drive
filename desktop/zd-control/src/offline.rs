@@ -125,6 +125,16 @@ pub fn create(cli: &Path, v: Create) -> Result<Volume> {
     );
     Ok(Volume { path: v.path, info })
 }
+pub fn delete_container(cli: &Path, target: &crate::VolumeRef) -> Result<()> {
+    let output = native(cli)?
+        .arg("delete")
+        .arg(&target.path)
+        .arg("--uuid")
+        .arg(target.uuid.to_string())
+        .output()?;
+    validate_status(output.status.success(), &output.stderr)
+}
+
 pub fn check(cli: &Path, path: &Path) -> Result<Report> {
     let r: Report = run(native(cli)?.arg("check").arg(path).arg("--full"))?;
     ensure!(r.full && r.nodes > 0, "Incomplete full check");

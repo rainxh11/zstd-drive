@@ -10,11 +10,16 @@ public static class TestTray {
 }
 "@
 }
-function Exit-TestDesktop([Diagnostics.Process]$Process, [IntPtr]$Window = $Process.MainWindowHandle) {
+function Exit-TestDesktop([Diagnostics.Process]$Process, [IntPtr]$Window = [IntPtr]::Zero) {
     if ($Process.HasExited) {return}
+    for ($attempt=0; $Window -eq [IntPtr]::Zero -and $attempt -lt 20; $attempt++) {
+        Start-Sleep -Milliseconds 100
+        $Process.Refresh()
+        $Window=$Process.MainWindowHandle
+    }
     [uint32]$owner = 0
     $null = [TestTray]::GetWindowThreadProcessId($Window, [ref]$owner)
-    if (!$Window -or $owner -ne $Process.Id) {throw 'Unexpected test window owner'}
+    if ($Window -eq [IntPtr]::Zero -or $owner -ne $Process.Id) {throw 'Unexpected test window owner'}
     # WM_APP + 67, WM_CONTEXTMENU. Find the tray menu by process, even when hidden.
     if (![TestTray]::PostMessage($Window, 32835, 0, 123)) {throw 'Could not request tray menu'}
     $root = [System.Windows.Automation.AutomationElement]::RootElement

@@ -23,7 +23,6 @@ public static class Capture {
  [DllImport("user32.dll")] public static extern bool ClientToScreen(IntPtr h,ref XY p);
  public struct XY {public int X,Y;}
  [DllImport("user32.dll")] public static extern IntPtr SetThreadDpiAwarenessContext(IntPtr h);
- public struct RECT {public int X,Y,W,H;}
 }
 "@
 $proc=[Diagnostics.Process]::Start($psi)
@@ -85,6 +84,12 @@ try{
     Start-Sleep -Milliseconds 550
     Hit-Button 'Close' $true
     if($proc.HasExited -or [TestTray]::IsWindowVisible($h)){throw 'Close should hide to tray'}
+    $null=[TestTray]::PostMessage($h,32835,0,1024)
+    Start-Sleep -Milliseconds 500
+    if(![TestTray]::IsWindowVisible($h)){throw 'Tray activation should restore the window'}
+    if(!$proc.CloseMainWindow()){throw 'Window close request failed'}
+    Start-Sleep -Milliseconds 500
+    if($proc.HasExited -or [TestTray]::IsWindowVisible($h)){throw 'WM_CLOSE should also hide to tray'}
     "Minimize, maximize, restore and close to tray passed"
 }finally{
     Exit-TestDesktop $proc $h

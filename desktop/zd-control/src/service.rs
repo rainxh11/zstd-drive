@@ -26,6 +26,10 @@ pub enum Request {
     Due(PathBuf, Uuid),
     Check,
     Shrink,
+    Remove {
+        target: VolumeRef,
+        delete_file: bool,
+    },
     Export(PathBuf),
     Mount(String),
     Open,
@@ -43,6 +47,7 @@ impl Request {
             Self::Inspect(_) | Self::InspectScheduled(..) => Action::OpenContainer,
             Self::Check => Action::Check,
             Self::Shrink => Action::Shrink,
+            Self::Remove { .. } => Action::Remove,
             Self::Export(_) => Action::Export,
             Self::Mount(_) => Action::Mount,
             Self::Open => Action::OpenDrive,
@@ -54,6 +59,7 @@ impl Request {
 }
 enum Outcome {
     Selected(Volume),
+    Deleted(VolumeRef),
     Checked(Report),
     Shrunk(ShrinkResult, Uuid, PathBuf),
     Exported(u64),
@@ -271,6 +277,7 @@ impl Worker {
                 let exit = std::mem::take(&mut self.exit_after_shrink);
                 match result? {
                     Outcome::Selected(v) => {
+                        self.state.missing = None;
                         self.state.selected = Some(v);
                         self.state.report = None;
                         self.state.manifest = None;
@@ -279,6 +286,7 @@ impl Worker {
                             self.state.letter = suggest()
                         }
                     }
+                    Outcome::Deleted(target) => self.clear_volume(target, true),
                     Outcome::Shrunk(result, uuid, path) => {
                         let now = SystemTime::now()
                             .duration_since(UNIX_EPOCH)
@@ -372,7 +380,47 @@ impl Worker {
         self.state.error = None;
         self.state.notice = None;
         self.state.shrink_progress = None;
+        self.state.removed = None;
+        // A missing saved file is a list entry, never a placeholder volume.
+        // Preserve permission and validation errors as errors.
+        let saved = match &request {
+            Request::Auto(entry) => Some((&entry.path, entry.uuid)),
+            Request::InspectScheduled(path, uuid) => Some((path, *uuid)),
+            _ => None,
+        };
+        if let Some((path, uuid)) = saved
+            && !path.try_exists()?
+        {
+            self.state.missing = Some(VolumeRef {
+                path: path.clone(),
+                uuid,
+            });
+            self.state.selected = None;
+            return Ok(());
+        }
         match request {
+            Request::Remove {
+                target,
+                delete_file,
+            } => {
+                ensure!(
+                    self.state.removal_target().as_ref() == Some(&target),
+                    "Volume selection changed."
+                );
+                if delete_file {
+                    ensure!(
+                        self.state.missing.is_none(),
+                        "Only list removal is available."
+                    );
+                    self.offline(Request::Remove {
+                        target,
+                        delete_file,
+                    })
+                } else {
+                    self.clear_volume(target, false);
+                    Ok(())
+                }
+            }
             Request::Auto(entry) => {
                 ensure!(
                     !self.state.blocked
@@ -421,6 +469,24 @@ impl Worker {
         }
     }
 
+    fn clear_volume(&mut self, target: VolumeRef, deleted: bool) {
+        self.config.remove_volume(&target);
+        self.state.selected = None;
+        self.state.missing = None;
+        self.state.report = None;
+        self.state.manifest = None;
+        self.state.last_shrink = None;
+        self.state.notice = Some(
+            if deleted {
+                "Volume and container file deleted."
+            } else {
+                "Volume removed from the list. No file was deleted."
+            }
+            .into(),
+        );
+        self.state.removed = Some(target);
+    }
+
     fn offline(&mut self, request: Request) -> Result<()> {
         let target = self
             .state
@@ -437,6 +503,9 @@ impl Worker {
             Request::Create(_) => "Creating volume…",
             Request::Inspect(_) | Request::InspectScheduled(..) => "Inspecting volume…",
             Request::Shrink => "Shrinking volume…",
+            Request::Remove {
+                delete_file: true, ..
+            } => "Deleting container…",
             Request::Check => {
                 self.state.report = None;
                 "Checking volume…"
@@ -459,6 +528,13 @@ impl Worker {
             match request {
                 Request::Create(spec) => Ok(Outcome::Selected(create(&cli, spec)?)),
                 Request::Inspect(path) => Ok(Outcome::Selected(inspect(&cli, &path)?)),
+                Request::Remove {
+                    target,
+                    delete_file: true,
+                } => {
+                    delete_container(&cli, &target)?;
+                    Ok(Outcome::Deleted(target))
+                }
                 Request::InspectScheduled(path, uuid) => {
                     let volume = inspect(&cli, &path)?;
                     ensure!(

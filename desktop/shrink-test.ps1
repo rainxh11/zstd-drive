@@ -1,6 +1,7 @@
 param([Parameter(Mandatory)]$Bin,[Parameter(Mandatory)]$Root,[Parameter(Mandatory)][ValidatePattern('^[A-Z]:$')][string]$Drive)
 $ErrorActionPreference='Stop'
 . "$PSScriptRoot\..\scripts\host-path.ps1"
+. "$PSScriptRoot\exit-test-app.ps1"
 $work=Join-Path (Resolve-Path -LiteralPath $Root).Path ("zd-shrink-"+[guid]::NewGuid())
 Assert-HostPath $work 640MB
 $null=New-Item -ItemType Directory $work
@@ -132,5 +133,5 @@ try{
     }
     Start-Sleep -Milliseconds 400
     $proc.Refresh()
-    if(!$proc.HasExited){$null=$proc.CloseMainWindow(); if(!$proc.WaitForExit(8000)){throw "Isolated UI still active PID $($proc.Id)"}}
+    Exit-TestDesktop $proc
 }

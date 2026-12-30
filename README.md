@@ -28,7 +28,7 @@ Use **Windows 11 x64** and a fixed local **NTFS** drive. Install [WinFsp](https:
 
 ### Windows setup
 
-1. Open the [latest release](https://github.com/rainxh11/zstd-drive/releases/latest) and download the `-setup.exe` asset. Compare `Get-FileHash .\ZstdDrive-0.1.1-setup.exe` with `SHA256SUMS.txt`.
+1. Open the [latest release](https://github.com/rainxh11/zstd-drive/releases/latest) and download the `-setup.exe` asset. Compare `Get-FileHash .\ZstdDrive-0.1.2-setup.exe` with `SHA256SUMS.txt`.
 2. Choose a new or empty folder. By default, use `%LOCALAPPDATA%\Programs\ZstdDrive`. Choose whether to create a desktop shortcut and launch immediately.
 3. Click **Install**. Setup checks the embedded ZIP and each file before moving the complete package into place.
 
@@ -66,7 +66,9 @@ For a manual update, install to a fresh folder and reopen your existing containe
 2. Under **Logical quota**, drag the slider, type a number or use the chevrons to step from 1 to 1,024. Choose **MB**, **GB** or **TB**. For a 1 TiB volume, select **1 TB** or **1,024 GB**. Start with **64 KiB** chunks and **Zstd level 3**. Choose **Create volume**.
 3. Select a free drive letter, choose **Mount**, then open the drive in Explorer. Only files you put on the new drive participate in compression.
 4. Open **Volumes** to compare logical usage with **Allocated on host** and see the last hour of reads and writes. Right-click the tray icon for current speeds. Scroll or move to the right edge to reveal the scrollbar.
-5. Close files and choose **Unmount** when finished. Closing the window with a drive mounted hides it to the tray. Use **Open container** to mount the same file later.
+5. Close files and choose **Unmount** when finished. Use **Open container** to mount the same file later.
+
+**Window controls.** Minimize sends the window to the taskbar. Click the middle button to maximize or restore. **X** and **Alt+F4** hide the window in the tray, even when no drives are mounted. Click the tray icon to reopen the window. To quit, right-click the tray icon and choose **Exit ZstdDrive**.
 
 | Create a volume | Manage startup and GPU settings |
 | --- | --- |
@@ -75,6 +77,15 @@ For a manual update, install to a fresh folder and reopen your existing containe
 **Startup.** On first launch the desktop app enables startup for your account by default. Change this in **Settings**. Enable **Auto-mount** on individual volumes to restore them at launch. Preferences live in `%USERPROFILE%\.zdrive\config.toml`. Use the same Windows account to mount them again.
 
 **Space.** Compare **Available to write** with free space on the disk holding the `.zdrive` file. Windows shows the smaller of unused quota and the estimated space for uncompressed data after reserves. A large, empty volume can still show a red bar when the backing disk has much less space than the quota. Free space on that disk to increase the write budget. See [storage layout and reclamation](STORAGE.md).
+
+## Remove a volume
+
+Unmount the drive, open **Volumes** and choose **Delete volume…**. Check the full path in the confirmation dialog.
+
+- **Remove from list** clears the saved entry and its settings. Keep the file and reopen it later with **Open container**.
+- **Delete permanently** also deletes the container and all files inside it. This skips the Recycle Bin.
+
+If a saved auto-mount or shrink schedule points to a file that is absent at launch, the volume appears as **Missing**. Its only action is **Remove from list…**. If you moved the file, remove the old entry and open it at its new location.
 
 ## Reclaim space
 

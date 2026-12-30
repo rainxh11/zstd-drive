@@ -12,7 +12,7 @@ cargo build --workspace --locked --release
 .\scripts\package.ps1
 ~~~
 
-For the desktop, build the separate workspace from `desktop` using its pinned toolchain. Pass the release executable to the root script with `-Gui` to include the app, embedded assets and notices. Run `scripts/package-test.ps1 -Archive <zip> -Drive Y:` with a free test letter. Test the creation controls with `desktop/quota-test.ps1 -Bin <extracted-folder> -Root <test-folder>`. Run `desktop/shrink-test.ps1 -Bin <extracted-folder> -Root <test-folder> -Drive Y:` with WinFsp and a free drive letter to verify mounted refusal, offline packing, remount integrity and automatic shrink after unmount. Both tests use a disposable profile and a separate instance event.
+For the desktop, build the separate workspace from `desktop` using its pinned toolchain. Pass the release executable to the root script with `-Gui` to include the app, embedded assets and notices. Run `scripts/package-test.ps1 -Archive <zip> -Drive Y:` with a free test letter. Test the creation controls with `desktop/quota-test.ps1 -Bin <extracted-folder> -Root <test-folder>`. Run `desktop/shrink-test.ps1 -Bin <extracted-folder> -Root <test-folder> -Drive Y:` with WinFsp and a free drive letter to verify mounted refusal, offline packing, remount integrity and automatic shrink after unmount. Run `desktop/window-test.ps1` and `desktop/removal-test.ps1` with the same `-Bin` and `-Root` arguments to test the native caption buttons, tray lifecycle, missing entries, list removal, UUID changes and permanent deletion. The UI tests use disposable profiles and a separate instance event. Run them one at a time.
 
 The portable codec, store, core and recovery tests are also selectable with `cargo test -p zd-codec -p zd-store -p zd-core -p zd-tests`. The Windows platform module owns Win32 calls. Only the mount executable imports WinFsp, using delay loading and the registered DLL. The [v2 binary layout](STORAGE.md) uses address-bound BLAKE3 checksums, an ordered in-memory index and copy-on-write updates. Reads are serialized with mutations, so reclaimed space cannot race an in-progress read. Six synchronous dispatcher threads bound concurrent work. The mount host processes large requests in segments of up to 8 MiB. The writer queue admits up to seven requests in order, one per dispatcher plus the foreground control loop. The active callback owns the engine while it runs. Compression runs synchronously. The raw mount option changes future writes for baseline comparisons.
 
@@ -22,7 +22,7 @@ Use the [GPU build steps](GPU.md) to compile the host, DirectStorage and compute
 
 ~~~powershell
 .\scripts\release.ps1 -Bin $bin -Gui "$base\ui\release\ZstdDrive.exe" -Out "$base\release"
-.\scripts\package-test.ps1 -Archive "$base\release\v0.1.1\ZstdDrive-0.1.1-portable.zip"
+.\scripts\package-test.ps1 -Archive "$base\release\v0.1.2\ZstdDrive-0.1.2-portable.zip"
 ~~~
 
 Match the versions in Cargo.toml and desktop/zd-gui/Cargo.toml. Use the setup feature only to package or test the installer. The release script embeds the verified portable ZIP, tests extraction, checks the no-overwrite behavior and creates a temporary Shell shortcut. Run the setup executable with --verify to repeat this without touching your desktop. Keep the ZIP, installer and checksums together in the GitHub release. Use the portable ZIP digest in bucket/zstd-drive.json.

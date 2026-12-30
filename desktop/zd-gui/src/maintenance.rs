@@ -68,13 +68,16 @@ impl Desktop {
                 continue;
             }
             if slots.clone().any(|(s, _)| {
-                s.session.as_ref().is_some_and(|v| {
-                    v.id.uuid == schedule.uuid
-                        || v.id
-                            .path
-                            .as_os_str()
-                            .eq_ignore_ascii_case(schedule.path.as_os_str())
-                })
+                s.missing
+                    .as_ref()
+                    .is_some_and(|v| schedule.matches(v.uuid, &v.path))
+                    || s.session.as_ref().is_some_and(|v| {
+                        v.id.uuid == schedule.uuid
+                            || v.id
+                                .path
+                                .as_os_str()
+                                .eq_ignore_ascii_case(schedule.path.as_os_str())
+                    })
             }) {
                 continue;
             }
@@ -82,7 +85,7 @@ impl Desktop {
             // opening a different container without cancelling the saved schedule.
             let idle = slots
                 .clone()
-                .filter(|(s, _)| s.session.is_none() && !s.done);
+                .filter(|(s, _)| s.session.is_none() && s.missing.is_none() && !s.done);
             let Some((state, controller)) = idle
                 .clone()
                 .find(|(s, _)| {

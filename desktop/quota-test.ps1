@@ -1,6 +1,7 @@
 param([Parameter(Mandatory)]$Bin,[Parameter(Mandatory)]$Root)
 $ErrorActionPreference='Stop'
 . "$PSScriptRoot\..\scripts\host-path.ps1"
+. "$PSScriptRoot\exit-test-app.ps1"
 $work=Join-Path $Root ("quota-"+[guid]::NewGuid())
 Assert-HostPath $work 128MB
 $null=New-Item -ItemType Directory $work
@@ -83,5 +84,5 @@ try{
     if ($volume.quota -ne 1TB){throw "Unexpected quota $($volume.quota)"}
     "Confirmed UI-created 1 TB quota in $work"
 } finally {
-    if(!$proc.HasExited){$null=$proc.CloseMainWindow(); if(!$proc.WaitForExit(1800)){$null=$proc.CloseMainWindow()}; if(!$proc.WaitForExit(8000)){throw "Isolated UI still active PID $($proc.Id)"}}
+    Exit-TestDesktop $proc
 }

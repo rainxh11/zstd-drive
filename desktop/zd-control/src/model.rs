@@ -362,6 +362,7 @@ pub enum Action {
     Mount,
     Check,
     Shrink,
+    Remove,
     Export,
     Inspect,
     OpenDrive,
@@ -379,9 +380,17 @@ pub struct Row {
     pub disabled: Option<&'static str>,
     pub divider: bool,
 }
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct VolumeRef {
+    pub path: PathBuf,
+    pub uuid: Uuid,
+}
+
 #[derive(Clone, Debug, Default)]
 pub struct Snapshot {
     pub selected: Option<Volume>,
+    pub missing: Option<VolumeRef>,
+    pub removed: Option<VolumeRef>,
     pub session: Option<Session>,
     pub operation: Option<String>,
     pub shrink_progress: Option<u8>,
@@ -398,6 +407,15 @@ pub struct Snapshot {
     pub runtime_issue: Option<String>,
 }
 impl Snapshot {
+    pub fn removal_target(&self) -> Option<VolumeRef> {
+        self.missing.clone().or_else(|| {
+            self.selected.as_ref().map(|v| VolumeRef {
+                path: v.path.clone(),
+                uuid: v.info.uuid,
+            })
+        })
+    }
+
     pub fn reason(&self, a: Action) -> Option<&'static str> {
         use Action::*;
         let live = self.session.as_ref();
@@ -411,6 +429,14 @@ impl Snapshot {
         }
         if self.operation.is_some() {
             return Some("Wait for the current operation to finish.");
+        }
+        if a == Remove {
+            if self.blocked || live.is_some() {
+                return Some("Unmount the volume before removing it.");
+            }
+            if self.missing.is_none() && self.selected.is_none() {
+                return Some("Choose a volume first.");
+            }
         }
         if a == Forget {
             return (!self.blocked || live.as_ref().is_some_and(|s| s.verified()))

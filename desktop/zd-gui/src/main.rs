@@ -82,12 +82,14 @@ mod desktop {
         Exit,
         Forget,
         Shrink,
+        Remove(u64),
     }
     #[derive(Debug, Clone, Copy, PartialEq, Eq)]
     pub enum Do {
         Run(Action),
         Nav(Page),
         Confirm,
+        DeleteFile,
         Cancel,
         Create,
         Browse,
@@ -317,26 +319,9 @@ mod desktop {
         fn close(&mut self, w: &mut Window, cx: &mut Context<Self>) {
             if self.modal.is_some() || self.selector.is_some() {
                 self.dispatch(Do::Cancel, w, cx);
-                return;
-            }
-            if self.state.session.is_none()
-                && self.state.operation.is_none()
-                && !self.waiting
-                && !self.picking
-                && !self.bench.busy
-                && !self
-                    .settings
-                    .value
-                    .shrink
-                    .iter()
-                    .any(|s| s.interval_minutes.is_some())
-                && self.other_live().is_none()
-            {
-                self.quit(cx);
-                return;
             }
             if !self.tray.online {
-                self.validation=Some("The notification icon is unavailable. Keep this window open until the drive closes.".into());
+                self.validation=Some("The tray icon is unavailable. Press Shift+F10 and choose Exit ZstdDrive to quit.".into());
                 cx.notify();
                 return;
             }
@@ -507,6 +492,28 @@ mod desktop {
             if style || latest.is_some() || others_changed {
                 let mut appearance = style;
                 if let Some(mut next) = latest {
+                    if let Some(target) = &next.removed
+                        && self.state.removed.as_ref() != Some(target)
+                    {
+                        let mut config = self.settings.value.clone();
+                        config.remove_volume(target);
+                        self.configure(config);
+                        // The same file can also be open in another offline slot.
+                        for slot in &self.others {
+                            if slot.state.reason(Action::Remove).is_none()
+                                && slot.state.removal_target().as_ref() == Some(target)
+                            {
+                                slot.controller.send(
+                                    slot.state.generation,
+                                    Request::Remove {
+                                        target: target.clone(),
+                                        delete_file: false,
+                                    },
+                                );
+                            }
+                        }
+                        self.goto(Page::Volumes, w, cx);
+                    }
                     self.maintenance.completed(&mut self.settings, &next);
                     next.prefs = self.settings.value.appearance;
                     if next.done && self.other_live().is_none() {
@@ -585,7 +592,11 @@ mod desktop {
                 {
                     continue;
                 }
-                if !matches!(action, Action::OpenDrive | Action::Refresh) {
+                let idle_exit = action == Action::Exit
+                    && self.state.session.is_none()
+                    && self.other_live().is_none()
+                    && self.settings.error.is_none();
+                if !idle_exit && !matches!(action, Action::OpenDrive | Action::Refresh) {
                     self.restore(w)
                 }
                 if self.modal.is_none() {
@@ -771,11 +782,19 @@ mod desktop {
                         self.quit(cx)
                     }
                 }
-                Run(a @ (Action::Stop | Action::Exit | Action::Forget | Action::Shrink)) => {
+                Run(
+                    a @ (Action::Stop
+                    | Action::Exit
+                    | Action::Forget
+                    | Action::Shrink
+                    | Action::Remove),
+                ) => {
+                    self.dialog_scroll.handle.set_offset(Point::default());
                     self.modal = Some(match a {
                         Action::Stop => Decision::Stop,
                         Action::Exit => Decision::Exit,
                         Action::Shrink => Decision::Shrink,
+                        Action::Remove => Decision::Remove(self.state.generation),
                         _ => Decision::Forget,
                     });
                     w.focus(&self.cancel_focus, cx);
@@ -785,17 +804,32 @@ mod desktop {
                 Nav(page) => self.goto(page, w, cx),
                 Close => self.close(w, cx),
                 Min => w.minimize_window(),
-                Max => w.zoom_window(),
+                Max => native::toggle_maximize(w),
                 Cancel => {
                     self.selector = None;
                     self.modal = None;
                     w.focus(&self.focus, cx)
                 }
-                Confirm => {
+                Confirm | DeleteFile => {
                     let decision = self.modal.take();
                     w.focus(&self.focus, cx);
                     if let Some(what) = decision {
-                        if what == Decision::Shrink {
+                        if let Decision::Remove(generation) = what {
+                            let delete_file = d == DeleteFile;
+                            if self.state.generation == generation
+                                && self.state.reason(Action::Remove).is_none()
+                                && (!delete_file || self.state.missing.is_none())
+                                && let Some(target) = self.state.removal_target()
+                            {
+                                self.goto(Page::Volumes, w, cx);
+                                self.send_request(Request::Remove {
+                                    target,
+                                    delete_file,
+                                });
+                            }
+                        } else if d == DeleteFile {
+                            return;
+                        } else if what == Decision::Shrink {
                             if self.state.reason(Action::Shrink).is_none() {
                                 self.scroll.handle.set_offset(Point::default());
                                 self.send_request(Request::Shrink)

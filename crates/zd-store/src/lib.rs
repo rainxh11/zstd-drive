@@ -378,6 +378,9 @@ impl Store {
     }
     pub fn open(path: &Path, writer: Option<&[u8]>) -> Result<Self> {
         let file = acquire(path, false, writer.is_some())?;
+        Self::from_locked_file(path, file, writer)
+    }
+    fn from_locked_file(path: &Path, file: File, writer: Option<&[u8]>) -> Result<Self> {
         let mut db = Index::new(file);
         let (disk, volume) = Disk::open(&mut db, writer)?;
         let store = Self {
@@ -388,6 +391,17 @@ impl Store {
         };
         store.check(false)?;
         Ok(store)
+    }
+    #[cfg(windows)]
+    pub fn delete(path: &Path, expected: Uuid) -> anyhow::Result<()> {
+        let file = zd_platform::open_for_removal(path)?;
+        let store = Self::from_locked_file(path, file, Some(&zd_platform::owner()?))?;
+        anyhow::ensure!(
+            store.volume.uuid == expected,
+            "Volume changed. Deletion cancelled."
+        );
+        let file = store.db.file.into_inner().map_err(|_| Invalid)?;
+        zd_platform::delete_on_close(file)
     }
     /// Called only after the owner, requested UUID and unclean payloads pass validation.
     pub fn begin_mount(&mut self) -> Result<()> {

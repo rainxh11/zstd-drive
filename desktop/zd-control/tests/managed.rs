@@ -64,6 +64,13 @@ fn managed() {
         |s: &Snapshot| s.session.as_ref().is_some_and(Session::verified) && s.operation.is_none();
     c.send(s.generation, Request::Mount(drive.clone()));
     let s = wait(&c, mounted);
+    assert!(s.reason(Action::Remove).is_some());
+    let target = VolumeRef {
+        path: path.clone(),
+        uuid: first,
+    };
+    assert!(delete_container(&cli, &target).is_err());
+    assert!(path.is_file());
     let mut config = Configuration {
         gpu_enabled: true,
         ..Default::default()
@@ -138,5 +145,14 @@ fn managed() {
         1
     );
     assert_eq!(fs::read(dest.join("renamed.bin")).unwrap(), data);
+    let wrong = VolumeRef {
+        path: path.clone(),
+        uuid: Uuid::new_v4(),
+    };
+    assert!(delete_container(&cli, &wrong).is_err());
+    assert!(check(&cli, &path).unwrap().full);
+    delete_container(&cli, &target).unwrap();
+    assert!(!path.try_exists().unwrap());
+    assert!(second.is_file());
     println!("Managed remount, busy, reconnect, secondary selection, full check and export passed");
 }

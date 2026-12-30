@@ -156,13 +156,7 @@ impl Desktop {
             .size(px(36.))
             .flex_none()
             .justify_center();
-        let shown = name
-            .chars()
-            .collect::<Vec<_>>()
-            .chunks(self.path_width)
-            .map(|part| format!("\u{2066}{}\u{2069}", part.iter().collect::<String>()))
-            .collect::<Vec<_>>()
-            .join("\n");
+        let shown = self.path_lines(path, self.path_width);
         row()
             .w_full()
             .child(t.data(shown).text_color(rgb(t.sub)).min_w_0().flex_1())
@@ -176,33 +170,54 @@ impl Desktop {
         row().items_start().text_color(rgb(self.t.sub)).child(glyph("info").text_color(rgb(self.t.sub)))
             .child(self.t.help("Experimental storage. Keep independent copies. Run programs and build scripts from NTFS.").flex_1())
     }
-    fn caption(&self, cx: &mut Context<Self>) -> Div {
+    fn path_lines(&self, path: &Path, width: usize) -> String {
+        path.to_string_lossy()
+            .chars()
+            .collect::<Vec<_>>()
+            .chunks(width.max(1))
+            .map(|part| format!("\u{2066}{}\u{2069}", part.iter().collect::<String>()))
+            .collect::<Vec<_>>()
+            .join("\n")
+    }
+
+    fn caption(&self, maximized: bool, cx: &mut Context<Self>) -> Div {
         let t = self.t;
         let mut d = row()
             .flex_none()
             .h(px(WINDOW_CAPTION))
             .w_full()
             .gap_0()
-            .justify_end()
-            .window_control_area(WindowControlArea::Drag);
-        for (label, shape, cmd, area) in [
-            ("Minimize", "min", Do::Min, WindowControlArea::Min),
+            // A drag region on the parent takes precedence over its children
+            // in the Windows non-client hit test. Keep the buttons in the client area.
+            .child(
+                div()
+                    .flex_1()
+                    .h_full()
+                    .window_control_area(WindowControlArea::Drag),
+            );
+        for (label, shape, cmd) in [
+            ("Minimize", "min", Do::Min),
             (
                 "Maximize or restore",
-                "max",
+                if maximized { "restore" } else { "max" },
                 Do::Max,
-                WindowControlArea::Max,
             ),
-            ("Close", "close", Do::Close, WindowControlArea::Close),
+            ("Close", "close", Do::Close),
         ] {
             let b = self
                 .clickable("window", label, cmd, cx)
                 .w(px(46.))
                 .h_full()
                 .justify_center()
-                .window_control_area(area)
+                .flex_none()
                 .child(glyph(shape).text_color(rgb(t.sub)));
-            d = d.child(tooltip(b, label.into(), t))
+            let hint = match cmd {
+                Do::Close => "Close to tray",
+                Do::Max if maximized => "Restore",
+                Do::Max => "Maximize",
+                _ => label,
+            };
+            d = d.child(tooltip(b, hint.into(), t))
         }
         d
     }
@@ -340,6 +355,27 @@ impl Desktop {
     }
     fn offline(&self, cx: &mut Context<Self>) -> Div {
         let t = self.t;
+        if let Some(v) = &self.state.missing {
+            return col().gap(px(12.)).child(t.title(filename(&v.path))).child(
+                t.panel()
+                    .child(
+                        row()
+                            .id("missing-volume")
+                            .role(Role::Status)
+                            .aria_label("Missing")
+                            .child(glyph("warning").text_color(rgb(t.error)))
+                            .child(div().text_color(rgb(t.error)).child("Missing")),
+                    )
+                    .child(t.help("The container file could not be found at its saved location."))
+                    .child(t.data(self.path_lines(&v.path, self.path_width)))
+                    .child(self.actions().child(self.button(
+                        "Remove from list…",
+                        A::Remove,
+                        false,
+                        cx,
+                    ))),
+            );
+        }
         let Some(v) = &self.state.selected else {
             return self.welcome(cx);
         };
@@ -351,7 +387,12 @@ impl Desktop {
                     .flex_wrap()
                     .justify_between()
                     .child(t.title(filename(&v.path)))
-                    .child(t.help("Offline")),
+                    .child(
+                        row().child(t.help("Offline")).child(
+                            self.button("Delete volume…", A::Remove, false, cx)
+                                .text_color(rgb(t.error)),
+                        ),
+                    ),
             )
             .child(self.location(&v.path, cx))
             .child(t.data(info.uuid.to_string()))
@@ -813,7 +854,61 @@ impl Desktop {
             .child(t.help(format!("Window tint {:.0}% · Tray tint {:.0}%. Windows accessibility settings take priority.",t.alpha*100.,t.alpha.max(0.90)*100.)))
             .child(self.actions().child(self.button("Reset appearance",Do::Reset,false,cx)).child(self.button("About",Do::Nav(Page::About),false,cx)))
     }
+    fn removal_dialog(&self, cx: &mut Context<Self>) -> Div {
+        let Some(target) = self.state.removal_target() else {
+            return div();
+        };
+        let t = self.t;
+        let missing = self.state.missing.is_some();
+        let title = if missing {
+            "Remove missing volume?"
+        } else {
+            "Delete volume?"
+        };
+        let width = (42. / t.scale) as usize;
+        let dialog = col()
+            .id("remove-volume")
+            .role(Role::Dialog)
+            .aria_label(title)
+            .max_h_full()
+            .w_full()
+            .max_w(px(464.))
+            .p(px(20.))
+            .gap(px(14.))
+            .bg(rgb(t.card))
+            .rounded(px(12.))
+            .child(t.title(title))
+            .child(t.data(self.path_lines(&target.path, width)))
+            .child(t.help(if missing {
+                "Remove the saved entry, auto-mount and shrink settings. No file will be deleted."
+            } else {
+                "Remove the saved entry and its settings. Keep the container to open it again later."
+            }))
+            .child(self.button("Remove from list", Do::Confirm, false, cx))
+            .when(!missing, |panel| {
+                panel.child(col()
+                    .gap(px(10.))
+                    .border_t_1()
+                    .border_color(rgb(t.edge))
+                    .pt(px(14.))
+                    .child(t.help("Permanently delete the .zdrive file and everything inside it. This skips the Recycle Bin and cannot be undone."))
+                    .child(self.button("Delete permanently", Do::DeleteFile, false, cx)
+                        .border_color(rgb(t.error))
+                        .text_color(rgb(t.error))))
+            })
+            .child(row().justify_end().child(self.button("Cancel", Do::Cancel, false, cx)));
+        row()
+            .size_full()
+            .justify_center()
+            .p(px(10.))
+            .bg(rgb(t.bg))
+            .child(self.dialog_scroll.attach(dialog, t))
+    }
+
     fn modal_view(&self, what: Decision, cx: &mut Context<Self>) -> Div {
+        if let Decision::Remove(_) = what {
+            return self.removal_dialog(cx);
+        }
         let (title,msg,cancel,confirm)=match (what,&self.state.session){
             (Decision::Shrink,None)=>{
                 let Some(volume)=&self.state.selected else {return div()};
@@ -921,7 +1016,9 @@ impl Desktop {
         let mut other = self.actions();
         let mut visible = false;
         for (i, slot) in self.others.iter().enumerate() {
-            let label = if let Some(s) = &slot.state.session {
+            let label = if let Some(v) = &slot.state.missing {
+                format!("{} · Missing", filename(&v.path))
+            } else if let Some(s) = &slot.state.session {
                 format!("{} · {}", s.id.drive, s.status())
             } else if slot.state.error.is_some() {
                 format!("{} · View error", slot.state.letter)
@@ -1040,7 +1137,7 @@ impl Render for Desktop {
             .border_color(tint(t.fg, ALPHA_RIM));
         if let Some(decision) = self.modal {
             return root
-                .child(self.caption(cx))
+                .child(self.caption(w.is_maximized(), cx))
                 .child(self.modal_view(decision, cx));
         }
         let elapsed = self.changed.elapsed().as_secs_f32();
@@ -1065,7 +1162,7 @@ impl Render for Desktop {
             .flex_1()
             .min_h_0()
             .bg(tint(t.bg, t.alpha))
-            .child(self.caption(cx))
+            .child(self.caption(w.is_maximized(), cx))
             .when(self.narrow, |d| d.child(self.nav(cx)))
             .child(self.scroll.attach(body, t));
         root.flex_row()

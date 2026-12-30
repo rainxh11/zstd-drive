@@ -192,7 +192,7 @@ impl Tray {
         assign(&mut d.szInfoTitle, "ZstdDrive is still running");
         assign(
             &mut d.szInfo,
-            "Use the notification icon to restore the window or safely unmount.",
+            "Click the tray icon to restore the window. Right-click it and choose Exit ZstdDrive to quit.",
         );
         unsafe {
             Shell_NotifyIconW(NIM_MODIFY, &d);
@@ -305,6 +305,22 @@ pub fn popup(window: &gpui::Window, r: RECT) -> bool {
         ) != 0;
         SetForegroundWindow(h);
         ok
+    }
+}
+pub fn toggle_maximize(w: &gpui::Window) {
+    // GPUI's Windows zoom() always maximizes. Use the current native placement
+    // so restore also works after a double-click or a Windows snap gesture.
+    let h = hwnd(w);
+    // SAFETY: h is the live GPUI window. Queue the change outside input dispatch.
+    unsafe {
+        ShowWindowAsync(
+            h,
+            if IsZoomed(h) != 0 {
+                SW_RESTORE
+            } else {
+                SW_MAXIMIZE
+            },
+        );
     }
 }
 pub fn show(w: &gpui::Window, show: bool) {

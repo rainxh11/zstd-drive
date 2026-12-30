@@ -82,6 +82,18 @@ impl Default for Configuration {
     }
 }
 impl Configuration {
+    pub fn remove_volume(&mut self, target: &crate::VolumeRef) {
+        self.auto_mount
+            .retain(|a| a.uuid != target.uuid || !same_path(&a.path, &target.path));
+        self.shrink
+            .retain(|s| !s.matches(target.uuid, &target.path));
+        if !self.auto_mount.iter().any(|a| a.uuid == target.uuid)
+            && !self.shrink.iter().any(|s| s.uuid == target.uuid)
+        {
+            self.gpu_overrides.remove(&target.uuid);
+        }
+    }
+
     pub fn shrink_for(&self, uuid: Uuid, path: &Path) -> Option<&ShrinkSchedule> {
         self.shrink.iter().find(|s| s.matches(uuid, path))
     }

@@ -357,6 +357,47 @@ pub fn backing(path: &Path, create: bool) -> Result<PathBuf> {
     validate_files(&p, create, true)?;
     Ok(p)
 }
+
+/// Deny other opens until the store has checked the exact file being removed.
+pub fn open_for_removal(path: &Path) -> Result<File> {
+    let path = backing(path, false)?;
+    ensure!(
+        path.extension()
+            .is_some_and(|e| e.eq_ignore_ascii_case("zdrive")),
+        "expected a .zdrive file"
+    );
+    let file = File::options()
+        .access_mode(GENERIC_READ | DELETE)
+        .share_mode(0)
+        .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT)
+        .open(path)
+        .context("Cannot open exclusively. Unmount the volume and close other handles first.")?;
+    lock(&file)?;
+    let mut info = BY_HANDLE_FILE_INFORMATION::default();
+    // SAFETY: the file and output struct live for the duration of this call.
+    unsafe { ok(GetFileInformationByHandle(file.as_raw_handle(), &mut info))? }
+    ensure!(
+        info.nNumberOfLinks == 1
+            && info.dwFileAttributes & (FILE_ATTRIBUTE_REPARSE_POINT | FILE_ATTRIBUTE_DIRECTORY)
+                == 0,
+        "linked file or directory refused"
+    );
+    Ok(file)
+}
+
+/// Delete by verified handle. Never resolve the path a second time.
+pub fn delete_on_close(file: File) -> Result<()> {
+    let disposition = FILE_DISPOSITION_INFO { DeleteFile: true };
+    // SAFETY: the handle remains open until the disposition has been applied.
+    unsafe {
+        ok(SetFileInformationByHandle(
+            file.as_raw_handle(),
+            FileDispositionInfo,
+            (&raw const disposition).cast(),
+            size_of::<FILE_DISPOSITION_INFO>() as u32,
+        ))
+    }
+}
 /// Recovery can read a transferred copy under a different owner. Keep the
 /// local path and link checks, for the single container.
 pub fn recovery_path(path: &Path) -> Result<PathBuf> {
