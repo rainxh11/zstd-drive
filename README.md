@@ -28,7 +28,7 @@ Use **Windows 11 x64** and a fixed local **NTFS** drive. Install [WinFsp](https:
 
 ### Windows setup
 
-1. Open the [latest release](https://github.com/rainxh11/zstd-drive/releases/latest) and download the `-setup.exe` asset. Compare `Get-FileHash .\ZstdDrive-0.1.2-setup.exe` with `SHA256SUMS.txt`.
+1. Open the [latest release](https://github.com/rainxh11/zstd-drive/releases/latest) and download the `-setup.exe` asset. Compare `Get-FileHash .\ZstdDrive-0.1.3-setup.exe` with `SHA256SUMS.txt`.
 2. Choose a new or empty folder. By default, use `%LOCALAPPDATA%\Programs\ZstdDrive`. Choose whether to create a desktop shortcut and launch immediately.
 3. Click **Install**. Setup checks the embedded ZIP and each file before moving the complete package into place.
 
@@ -126,6 +126,8 @@ Choose **Benchmark**, select the host drive where you plan to store your contain
 ## Command line
 
 Open PowerShell in the installation folder. With Scoop you can use `zdrive` anywhere in place of `.\zdrive.exe`. Pick an unused letter and keep the printed file path and UUID.
+
+For drive arguments you can enter `Z`, `Z:`, `Z:\` or `Z:/` in either case. Use `zdrive stats Z: --json` for a mounted drive and `zdrive inspect "D:\Volumes\projects.zdrive"` for a closed container. If no host answers, check the mount in **Volumes**. A saved drive letter alone doesn't mean the volume is mounted.
 
 ~~~powershell
 $dir = Join-Path $env:LOCALAPPDATA ("ZDrive-" + [guid]::NewGuid())

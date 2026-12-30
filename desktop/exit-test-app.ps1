@@ -26,10 +26,13 @@ function Exit-TestDesktop([Diagnostics.Process]$Process, [IntPtr]$Window = [IntP
     $condition = [System.Windows.Automation.PropertyCondition]::new(
         [System.Windows.Automation.AutomationElement]::ProcessIdProperty, $Process.Id)
     $timer = [Diagnostics.Stopwatch]::StartNew()
+    $retryAt = 1500
     while ($timer.Elapsed.TotalSeconds -lt 6) {
         Start-Sleep -Milliseconds 140
+        $menuVisible = $false
         foreach ($candidate in $root.FindAll([System.Windows.Automation.TreeScope]::Children,$condition)) {
             if ($candidate.Current.Name -ne 'ZstdDrive menu') {continue}
+            $menuVisible = $true
             $exit = $candidate.FindFirst([System.Windows.Automation.TreeScope]::Descendants,
                 [System.Windows.Automation.PropertyCondition]::new(
                     [System.Windows.Automation.AutomationElement]::NameProperty,'Exit ZstdDrive'))
@@ -37,6 +40,13 @@ function Exit-TestDesktop([Diagnostics.Process]$Process, [IntPtr]$Window = [IntP
             $exit.GetCurrentPattern([System.Windows.Automation.InvokePattern]::Pattern).Invoke()
             if (!$Process.WaitForExit(8000)) {throw 'Tray exit failed'}
             return
+        }
+        # The menu dismisses on focus loss. Only reopen a dismissed menu.
+        if (!$menuVisible -and $timer.ElapsedMilliseconds -ge $retryAt -and !$Process.HasExited) {
+            $null = [TestTray]::GetWindowThreadProcessId($Window, [ref]$owner)
+            if ($owner -ne $Process.Id) {throw 'Test window changed'}
+            $null = [TestTray]::PostMessage($Window, 32835, 0, 123)
+            $retryAt += 1500
         }
     }
     throw "No idle tray exit for isolated PID $($Process.Id)"

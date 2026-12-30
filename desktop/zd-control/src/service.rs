@@ -116,6 +116,7 @@ impl Controller {
             next: Instant::now(),
             backoff: 100,
             record: PathBuf::new(),
+            missing_record: None,
             operation: 0,
             exit_after_shrink: false,
             pending_shrink: None,
@@ -173,6 +174,7 @@ struct Worker {
     host: PathBuf,
     cli: PathBuf,
     record: PathBuf,
+    missing_record: Option<Record>,
     tx: Sender<Event>,
     out: Sender<Snapshot>,
     cancel: Arc<AtomicBool>,
@@ -190,6 +192,15 @@ struct Worker {
     diagnostic: Option<PathBuf>,
 }
 impl Worker {
+    fn missing_after_exit(id: &Record) -> bool {
+        let Some((pid, created)) = id.process else {
+            return false;
+        };
+        matches!(id.path.try_exists(), Ok(false))
+            && os::free_drive(&id.drive).is_ok()
+            && matches!(os::Process::recorded_exited(pid, created), Ok(true))
+    }
+
     fn init(&mut self) -> Result<()> {
         os::private_dir(&self.dir)?;
         self.record = self
@@ -200,6 +211,14 @@ impl Worker {
         if self.record.try_exists()? {
             let id: Record = serde_json::from_slice(&fs::read(os::plain_path(&self.record)?)?)?;
             id.validate()?;
+            if Self::missing_after_exit(&id) {
+                self.state.missing = Some(VolumeRef {
+                    path: id.path.clone(),
+                    uuid: id.uuid,
+                });
+                self.missing_record = Some(id);
+                return Ok(());
+            }
             ensure!(
                 id.exe == self.host,
                 "Launch the original package at {} to reconnect.",
@@ -223,12 +242,15 @@ impl Worker {
     fn run(mut self, rx: Receiver<Event>) {
         if let Err(e) = self.init() {
             self.state.blocked = true;
-            self.state.error = Some(format!(
-                "Cannot verify saved session. {e:#} Inspect a known drive with zdrive stats <letter>: --json. No mount was adopted."
-            ));
+            let mut message = format!("Cannot verify saved session. {e:#} No mount was adopted.");
             if let Some(s) = &mut self.state.session {
+                message.push_str(&format!(
+                    " Check the saved drive with zdrive stats {} --json",
+                    s.id.drive
+                ));
                 s.fail("Previous exit unverified".into());
             }
+            self.state.error = Some(message);
         }
         self.publish();
         while !self.cancel.load(Relaxed) {
@@ -417,6 +439,22 @@ impl Worker {
                         delete_file,
                     })
                 } else {
+                    if let Some(saved) = &self.missing_record
+                        && target.uuid == saved.uuid
+                        && target.path == saved.path
+                    {
+                        let record: Record =
+                            serde_json::from_slice(&fs::read(os::plain_path(&self.record)?)?)?;
+                        ensure!(
+                            &record == saved && Self::missing_after_exit(&record),
+                            "The saved session changed. Reopen ZstdDrive to check its status."
+                        );
+                        fs::rename(
+                            &self.record,
+                            self.dir.join(format!("unresolved-{}.json", Uuid::new_v4())),
+                        )?;
+                        self.missing_record = None;
+                    }
                     self.clear_volume(target, false);
                     Ok(())
                 }

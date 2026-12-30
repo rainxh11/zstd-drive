@@ -66,9 +66,24 @@ function Assert-Absent([string[]]$names){
     $all=$window.FindAll([System.Windows.Automation.TreeScope]::Descendants,[System.Windows.Automation.Condition]::TrueCondition)
     foreach($item in $all){if($names -contains $item.Current.Name){throw "Unexpected $($item.Current.Name)"}}
 }
-foreach($case in 'missing-auto','missing-scheduled','keep','replace','delete'){
+foreach($case in 'missing-auto','missing-scheduled','missing-session','keep','replace','delete'){
     $missing=$case -like 'missing-*'
     Save-TestVolume $missing ($case -eq 'missing-auto')
+    if ($case -eq 'missing-session') {
+        $letter=90..68 | ForEach-Object { "$([char]$_):" } | Where-Object { !(Test-Path "$_\") } | Select-Object -First 1
+        if(!$letter){throw 'No free letter for the interrupted session test'}
+        $dir="$work\50LAB ZDrive\managed-$($volume.uuid)"
+        $record="$dir\session-$([Diagnostics.Process]::GetCurrentProcess().SessionId).json"
+        $previous=Start-Process -FilePath "$Bin\zdrive.exe" -ArgumentList '--version' -PassThru -Wait -WindowStyle Hidden
+        $data=@{
+            schema=1; uuid=$volume.uuid; path="$work\unavailable\Example.zdrive"
+            drive=$letter; mount_id=[guid]::NewGuid().ToString(); exe="$Bin\zd-windows.exe"
+            process=@($previous.Id,$previous.StartTime.ToFileTimeUtc())
+        }
+        $data|ConvertTo-Json|Set-Content -LiteralPath $record
+        $original=(Get-FileHash -LiteralPath $record).Hash
+        'start_with_windows = false'|Set-Content -LiteralPath $config
+    }
     $proc=[Diagnostics.Process]::Start($psi)
     try {
         if($missing){
@@ -104,6 +119,10 @@ foreach($case in 'missing-auto','missing-scheduled','keep','replace','delete'){
         Exit-TestDesktop $proc
     }
     if(Select-String -Quiet -LiteralPath $config -Pattern $volume.uuid){throw "Stale settings in $config"}
+    if($case -eq 'missing-session'){
+        $saved=Get-ChildItem -LiteralPath $dir -Filter 'unresolved-*.json'
+        if((Test-Path $record) -or !$saved -or (Get-FileHash $saved.FullName).Hash -ne $original){throw 'Expected an intact archived record'}
+    }
     if($case -eq 'delete'){
         if(Test-Path -LiteralPath $path){throw 'File was not deleted'}
     }elseif((Get-FileHash $path).Hash -ne $hash){throw 'File changed'}

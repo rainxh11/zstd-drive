@@ -229,6 +229,7 @@ fn online(cmd: Cmd) -> Result<()> {
             dense_root,
             maintenance,
         } => {
+            let drive = os::drive(&drive)?;
             let mut process = std::process::Command::new(
                 std::env::current_exe()?.with_file_name("zd-windows.exe"),
             );

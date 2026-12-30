@@ -37,6 +37,23 @@ pub struct Process {
 }
 
 impl Process {
+    /// A missing PID or a different creation time rules out the recorded host.
+    /// Access errors do not establish that the original process has exited.
+    pub fn recorded_exited(pid: u32, created: u64) -> Result<bool> {
+        // SAFETY: successful OpenProcess returns one owned handle with query and wait rights.
+        let handle = unsafe { OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION | 0x100000, 0, pid) };
+        if handle.is_null() {
+            let error = io::Error::last_os_error();
+            if error.raw_os_error() == Some(ERROR_INVALID_PARAMETER as i32) {
+                return Ok(true);
+            }
+            return Err(error.into());
+        }
+        // SAFETY: ownership of the non-null process handle passes to OwnedHandle.
+        let process = Self::from_owned(unsafe { OwnedHandle::from_raw_handle(handle) }, pid)?;
+        Ok(process.created != created || process.exit()?.is_some())
+    }
+
     pub fn reopen(pid: u32, exe: &Path, created: Option<u64>) -> Result<Self> {
         // SAFETY: OpenProcess returns a new handle on success. No termination rights requested.
         unsafe {

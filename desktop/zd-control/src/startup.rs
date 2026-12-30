@@ -184,8 +184,11 @@ impl Configuration {
             return Ok(value);
         }
         let bytes = fs::read_to_string(os::plain_path(path)?)?;
-        let config: Self = toml::from_str(&bytes)
+        let mut config: Self = toml::from_str(&bytes)
             .map_err(|e| anyhow::anyhow!("Invalid config.toml. {}", e.message()))?;
+        for entry in &mut config.auto_mount {
+            entry.drive = os::drive(&entry.drive)?;
+        }
         config.validate()?;
         Ok(config)
     }
@@ -432,7 +435,10 @@ impl Slot {
                 continue;
             }
             let mut scheduled = slot(base.join(format!("managed-{}", item.uuid)), None)?;
-            if !scheduled.state.blocked && scheduled.state.session.is_none() {
+            if !scheduled.state.blocked
+                && scheduled.state.session.is_none()
+                && scheduled.state.missing.is_none()
+            {
                 scheduled.controller.send(
                     scheduled.state.generation,
                     Request::InspectScheduled(item.path.clone(), item.uuid),
@@ -454,6 +460,7 @@ impl Slot {
                 continue;
             };
             if slot.state.session.is_some()
+                || slot.state.missing.is_some()
                 || blocked
                 || active
                     .iter()
@@ -515,6 +522,11 @@ mod tests {
         c.start_with_windows = false;
         c.save(&path).unwrap();
         assert_eq!(Configuration::load(&path).unwrap(), c);
+        let saved = fs::read_to_string(&path).unwrap();
+        for alias in ["y", "y:", "Y:/"] {
+            fs::write(&path, saved.replace("Y:", alias)).unwrap();
+            assert_eq!(Configuration::load(&path).unwrap(), c);
+        }
         c.auto_mount.push(a);
         assert!(c.save(&path).is_err());
         fs::write(&path, "[broken").unwrap();

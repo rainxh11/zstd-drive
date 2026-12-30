@@ -709,8 +709,14 @@ impl Desktop {
             }
         }
         if self.state.blocked {
-            d=d.child(t.help("Previous exit unverified. Use zdrive stats <letter>: --json for a known drive. Set aside only obsolete controller records."))
-            .child(self.button("Set aside saved record…",A::Forget,false,cx))
+            if let Some(s) = &self.state.session {
+                d = d.child(t.data(format!("zdrive stats {} --json", s.id.drive)));
+            }
+            d = d
+                .child(
+                    t.help("Previous exit unverified. Set aside only obsolete controller records."),
+                )
+                .child(self.button("Set aside saved record…", A::Forget, false, cx))
         }
         d.child(
             self.actions()

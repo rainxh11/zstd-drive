@@ -246,6 +246,7 @@ mod desktop {
             let idx = others
                 .iter()
                 .position(|s| s.state.session.is_some() || s.state.blocked || !s.ready())
+                .or_else(|| others.iter().position(|s| s.state.missing.is_some()))
                 .unwrap_or_default();
             let Slot {
                 controller,

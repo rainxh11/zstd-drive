@@ -27,7 +27,9 @@ fn identifier(value: Option<std::ffi::OsString>) -> anyhow::Result<String> {
 #[cfg(windows)]
 fn main() -> anyhow::Result<()> {
     let mut args = std::env::args_os().skip(1);
-    let command = args.next().unwrap_or_default();
+    let command = args.next().ok_or_else(|| anyhow::anyhow!(
+        "This is the filesystem host. Open ZstdDrive.exe or run zdrive mount <file.zdrive> --drive Z:"
+    ))?;
     if command == "mount" || command == "mount-managed" {
         let path =
             std::path::PathBuf::from(args.next().ok_or_else(|| anyhow::anyhow!("missing path"))?);

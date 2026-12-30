@@ -83,11 +83,40 @@ pub fn descriptor(inherit: bool) -> Result<Vec<u8>> {
     }
 }
 pub fn drive(s: &str) -> Result<String> {
-    ensure!(
-        s.len() == 2 && s.as_bytes()[0].is_ascii_alphabetic() && s.ends_with(':'),
-        "expected drive letter such as Z:"
-    );
-    Ok(s.to_ascii_uppercase())
+    match s.trim().as_bytes() {
+        [letter] | [letter, b':'] | [letter, b':', b'\\' | b'/']
+            if letter.is_ascii_alphabetic() =>
+        {
+            Ok(format!("{}:", char::from(letter.to_ascii_uppercase())))
+        }
+        _ => anyhow::bail!(
+            "invalid drive {s:?}. Use a drive letter or root (Z, Z: or Z:\\). For a .zdrive file, use zdrive inspect."
+        ),
+    }
+}
+
+#[test]
+fn drive_spellings() {
+    for input in ["Z", "z", "Z:", "z:", "Z:\\", "z:/", " Z:\\ \t"] {
+        assert_eq!(drive(input).unwrap(), "Z:");
+    }
+    for input in [
+        "",
+        " ",
+        ":",
+        "ZZ",
+        "8:",
+        "é:",
+        "Z::",
+        "Z\\",
+        "Z:dir",
+        "Z:\\dir",
+        "Z://",
+        "\\\\host\\share",
+        "sample.zdrive",
+    ] {
+        assert!(drive(input).is_err(), "accepted {input:?}");
+    }
 }
 pub fn free_drive(s: &str) -> Result<String> {
     let d = drive(s)?;
@@ -556,9 +585,13 @@ pub fn request(d: &str, msg: &str) -> Result<String> {
 }
 fn send(d: &str, msg: &str, before: impl FnOnce(&File) -> Result<()>) -> Result<String> {
     use io::{Read, Write};
-    let name = pipe_name(d)?;
+    let letter = drive(d)?;
+    let name = pipe_name(&letter)?;
     // SAFETY: WaitNamedPipe reads the terminated name for at most one second.
-    unsafe { ok(WaitNamedPipeW(name.as_ptr(), 1000)).context("no active ZDrive control pipe")? }
+    unsafe {
+        ok(WaitNamedPipeW(name.as_ptr(), 1000))
+            .with_context(|| format!("No ZDrive host answered for {letter} in this Windows session. Check that the volume is mounted."))?
+    }
     let mut file = File::options()
         .read(true)
         .write(true)
@@ -566,7 +599,7 @@ fn send(d: &str, msg: &str, before: impl FnOnce(&File) -> Result<()>) -> Result<
         .open(format!(
             r"\\.\pipe\50lab-zdrive-{}-{}",
             sid_text()?,
-            &drive(d)?[..1]
+            &letter[..1]
         ))?;
     before(&file)?;
     file.write_all(msg.as_bytes())?;
@@ -578,23 +611,21 @@ fn send(d: &str, msg: &str, before: impl FnOnce(&File) -> Result<()>) -> Result<
 
 pub fn unmount(d: &str, uuid: &str) -> Result<()> {
     use std::os::windows::io::OwnedHandle;
-    let mut server = null_mut();
+    let mut server = None;
     let response = send(d, &format!("stop {uuid}"), |file| {
         let mut pid = 0;
         // SAFETY: the live connected pipe identifies this server. Only request wait and query access.
         unsafe {
             ok(GetNamedPipeServerProcessId(file.as_raw_handle(), &mut pid))?;
-            server = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION | 0x100000, 0, pid);
-            if server.is_null() {
+            let handle = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION | 0x100000, 0, pid);
+            if handle.is_null() {
                 return Err(io::Error::last_os_error().into());
             }
+            server = Some(OwnedHandle::from_raw_handle(handle));
         }
         Ok(())
-    });
-    ensure!(!server.is_null(), "cannot identify mount process");
-    // SAFETY: the preceding successful OpenProcess returned an owned process handle.
-    let process = unsafe { OwnedHandle::from_raw_handle(server) };
-    let response = response?;
+    })?;
+    let process = server.context("cannot identify mount process")?;
     ensure!(response == "draining", "{response}");
     let mut code = 0;
     // SAFETY: the owned process handle is valid through both calls. The exit code is writable.
