@@ -63,4 +63,4 @@ I ran the patched x64 driver version `2.2.26323.zdrive1` in an isolated Windows 
 | 3 rounds, 1 writer, 256 MiB each | 3 | 977,272,832 | 4 |
 | 4 rounds, 4 writers, 256 MiB each | 16 | 4,433,379,328 | 5 |
 
-Every file matched the original SHA-256 digest and all nine checks found zero orphaned chunks. The guest reported zero kernel power or bugcheck events during the test boot. After reboot I verified Secure Boot on, test signing off, temporary certificates removed and stock WinFsp 2.2.26323.ada6de1 running. This covers only the C driver and these workloads. Docker, WSL and the Rust port have no results here.
+Every file matched the original SHA-256 digest and all nine checks found zero orphaned chunks. The guest reported zero kernel power or bugcheck events during the test boot. After reboot I verified Secure Boot on, test signing off, temporary certificates removed and stock WinFsp 2.2.26323.ada6de1 running. These numbers cover the C driver only. I recorded [Rust driver results](rust/GUEST.md) separately. I did not use Docker or WSL for these tests.

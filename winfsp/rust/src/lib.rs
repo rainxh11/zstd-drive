@@ -4,10 +4,13 @@
 #![deny(unsafe_code)]
 
 pub mod buffer;
+pub mod control;
 pub mod device;
 pub mod ioq;
 pub mod irp;
 pub mod name;
+pub mod nodes;
+pub mod ops;
 pub mod statistics;
 pub mod status;
 pub mod sxs;

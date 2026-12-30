@@ -46,6 +46,7 @@ static void emit(const void *data, SIZE_T count)
     puts(s);
 }
 
+#include "operations.h"
 int main(void)
 {
     ULONG layout[] = {
@@ -153,5 +154,6 @@ int main(void)
         }
         emit(inherited,sizeof inherited);
     }
+    operations();
     return 0;
 }

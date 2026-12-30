@@ -188,5 +188,55 @@ fn patched_x64_reference() {
         });
         check(&inherited);
     }
+    use winfsp_driver::ops::{self, Create, RequestBuilder, SetInformation};
+    for kind in [1, 2, 3, 4, 7, 8, 9, 10, 11, 12, 13, 14, 19, 20, 21] {
+        let mut storage = [0xab; 256];
+        let mut r = RequestBuilder::new(
+            &mut storage,
+            kind,
+            0x123456789abcdef0u64.try_into().unwrap(),
+        )
+        .unwrap();
+        if !matches!(kind, ops::CREATE | ops::QUERY_VOLUME | ops::SET_VOLUME) {
+            r.contexts(0x1122334455667788, 0x9988776655443322);
+        }
+        let x = b"x\0\0\0";
+        match kind {
+            ops::CREATE => r.create(Create {
+                name: b"a\0:\0b\0\0\0",
+                options: 0x3020100,
+                attributes: 22,
+                allocation_size: 0x100000010,
+                access_token: 0x100000020,
+                desired_access: 33,
+                granted_access: 44,
+                share_access: 5,
+                flags: 257,
+                named_stream: 2,
+                security_descriptor: b"abcd",
+                extra: b"xyz",
+            }),
+            ops::OVERWRITE => r.overwrite(13, 0x800000000, true, b"xyz"),
+            ops::CLEANUP => r.cleanup(33, x),
+            ops::SET_INFORMATION => r.set_information(SetInformation::Rename {
+                name: x,
+                token: 0x200000001,
+                flags: Some(3),
+            }),
+            ops::SET_EA => r.set_ea(b"xyz"),
+            ops::SET_VOLUME => r.set_volume_label(x),
+            ops::QUERY_DIRECTORY => r.query_directory(
+                0x100000020u64.try_into().unwrap(),
+                65536,
+                Some(x),
+                Some(b"y\0\0\0"),
+                3,
+            ),
+            ops::SET_SECURITY => r.set_security(5, b"abcd"),
+            _ => Ok(&mut r),
+        }
+        .unwrap();
+        check(r.finish());
+    }
     assert_eq!(records.next(), None);
 }

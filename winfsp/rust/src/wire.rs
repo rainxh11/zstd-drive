@@ -36,6 +36,10 @@ pub struct Reply<'a> {
 }
 
 impl<'a> Reply<'a> {
+    /// Validated record, excluding any alignment padding after Size.
+    pub fn frame(&self) -> &'a [u8] {
+        self.frame
+    }
     pub fn consume(buf: &'a [u8]) -> Result<(Self, &'a [u8]), Status> {
         let header = buf.get(..RESPONSE).ok_or(INVALID_PARAMETER)?;
         let size = u16::from_le_bytes(get(header, 2)) as usize;
@@ -66,6 +70,10 @@ impl<'a> Reply<'a> {
     }
     pub(crate) fn write_file_size(&self) -> u64 {
         u64::from_le_bytes(get(self.frame, WRITE_SIZE))
+    }
+    /// Bind a copied record to the expected operation after queue lookup.
+    pub fn response(&self, kind: u32) -> Result<crate::ops::Response<'a>, Status> {
+        crate::ops::Response::parse(self.frame, kind, self.hint.ok_or(INVALID_PARAMETER)?)
     }
 }
 
