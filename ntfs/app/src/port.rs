@@ -49,7 +49,7 @@ pub fn listen(
     };
     ensure!(
         hr >= 0,
-        "ZdFilter port {hr:#x}. Load the matching driver and run one elevated worker."
+        "ZdFilter port {hr:#x}. Close any other worker. If the installed filter is from another version, restore your folders before upgrading."
     );
     let port = Arc::new(unsafe { OwnedHandle::from_raw_handle(handle) });
     let handler = Arc::new(handler);

@@ -1,20 +1,20 @@
 {
-    "version": "0.3.2",
+    "version": "0.3.3",
     "description": "Compress NTFS folders with indexed Zstandard blocks, a Rust minifilter and a Windows desktop app.",
     "homepage": "https://github.com/rainxh11/zstd-drive",
     "license": "GPL-3.0-only",
     "notes": [
-        "Scoop installs the app and unsigned driver files only. Use a disposable Windows 11 x64 Hyper-V guest named ZDRIVE-LAB with test signing enabled and Secure Boot off.",
-        "Read $dir\\START-HERE.md for guest driver setup, SDK tools and recovery. Restore all folders and remove the service before upgrading or uninstalling.",
+        "Open ZstdDrive, click Connect filter and approve UAC. The app automatically installs and starts its bundled test-signed NTFS filter.",
+        "Disposable Windows 11 x64 test VM only. Windows must allow test-signed drivers. Restore folders and remove the service before upgrading or uninstalling.",
         "Version 0.3.x cannot open legacy .zdrive containers. Export those files with the matching 0.2.x tools first."
     ],
     "architecture": {
         "64bit": {
-            "url": "https://github.com/rainxh11/zstd-drive/releases/download/v0.3.2/ZstdDrive-0.3.2-windows-x64.zip",
-            "hash": "10613ba05f440124d0e7da9a24c55510267a1f6ebf7c8c1150aa85ad77511b18"
+            "url": "https://github.com/rainxh11/zstd-drive/releases/download/v0.3.3/ZstdDrive-0.3.3-windows-x64.zip",
+            "hash": "b57cecbe89ca9a2f3f93982968dbf95e04d79b446c757770108306babc9d125b"
         }
     },
-    "extract_dir": "ZstdDrive-0.3.2-windows-x64",
+    "extract_dir": "ZstdDrive-0.3.3-windows-x64",
     "bin": "ZstdDrive.exe",
     "shortcuts": [
         [

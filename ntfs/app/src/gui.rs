@@ -195,17 +195,17 @@ impl Dashboard {
             if self.online() {
                 self.history.push(&self.stats);
                 if self.starting.take().is_some() {
-                    self.report(Ok(()), "Worker connected")
+                    self.report(Ok(()), "Filter connected")
                 }
             }
         }
         if let Some(t) = self.starting
-            && t.elapsed().as_secs() > 4
+            && (self.home.join("error.txt").is_file() || t.elapsed().as_secs() >= 25)
         {
             self.starting = None;
             self.failed = true;
             self.notice = fs::read_to_string(self.home.join("error.txt")).unwrap_or_else(|_| {
-                "Worker did not respond. Check that ZdFilter is loaded.".into()
+                "Connection timed out. Check the Windows service and Code Integrity logs.".into()
             });
         }
         if let Ok(s) = policy::load(&self.home.join("settings.json")) {
@@ -315,7 +315,10 @@ impl Dashboard {
                             if res.is_ok() {
                                 self.starting = Some(Instant::now())
                             }
-                            self.report(res, "Connecting…");
+                            self.report(
+                                res,
+                                "Checking ZdFilter, installing or starting it if needed…",
+                            );
                         }
                     });
                 });

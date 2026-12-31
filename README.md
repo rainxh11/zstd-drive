@@ -9,8 +9,8 @@
 </p>
 
 <p align="center">
-  <a href="https://github.com/rainxh11/zstd-drive/releases/download/v0.3.2/ZstdDrive-0.3.2-windows-x64.zip"><strong>Download 0.3.2 for Windows x64</strong></a> ·
-  <a href="https://github.com/rainxh11/zstd-drive/releases/tag/v0.3.2">Release notes and checksums</a> ·
+  <a href="https://github.com/rainxh11/zstd-drive/releases/download/v0.3.3/ZstdDrive-0.3.3-windows-x64.zip"><strong>Download 0.3.3 for Windows x64</strong></a> ·
+  <a href="https://github.com/rainxh11/zstd-drive/releases/tag/v0.3.3">Release notes and checksums</a> ·
   <a href="#install-with-scoop">Scoop</a> ·
   <a href="#try-it-in-a-vm">Setup</a> ·
   <a href="#benchmarks">Benchmarks</a> ·
@@ -20,7 +20,7 @@
 Choose an NTFS folder and keep using its existing path. ZstdDrive compresses eligible files in place. Its Rust minifilter and CPU worker use an index of **64 KiB blocks** so an application can read or update part of a file without unpacking the rest. No virtual drive, container or extra drive letter is required.
 
 > [!WARNING]
-> **Use disposable data in an isolated Windows 11 x64 test VM.** The driver in the ZIP is unsigned and uses experimental filter identifiers. Normal access to compressed files requires the loaded driver and a running worker. Keep independent backups. Do not use system folders, live virtual disks, databases or important files.
+> **Use disposable data in an isolated Windows 11 x64 test VM.** The bundled driver is test-signed and uses experimental filter identifiers. Windows must permit test-signed drivers. Normal access to compressed files requires the loaded driver and a running worker. Keep independent backups. Do not use system folders, live virtual disks, databases or important files.
 
 ![ZstdDrive Overview showing two active NTFS folders, compression and read throughput, peak speeds and driver cache hits](assets/screenshots/overview.png)
 
@@ -48,7 +48,7 @@ The paired trials used identical 16 MiB files on the same filtered volume. Nearb
 
 Upgrading from an earlier 0.3.x release? First [restore the test folders and remove the previous service](#restore-and-recover). Install the new dashboard, worker and driver together. The app converts previous two-list configurations to a single effective rule.
 
-Use a dedicated, single-user Hyper-V guest with computer name **`ZDRIVE-LAB`** and an NTFS scratch disk. The supplied installer checks the guest identity. It requires Secure Boot off and [Windows test signing enabled](https://learn.microsoft.com/en-us/windows-hardware/drivers/install/the-testsigning-boot-configuration-option). These settings reduce boot protection. The installer leaves boot policy unchanged.
+Use a disposable, single-user Windows 11 x64 VM with an NTFS scratch disk. It requires Secure Boot off and [Windows test signing enabled](https://learn.microsoft.com/en-us/windows-hardware/drivers/install/the-testsigning-boot-configuration-option). These settings reduce boot protection. The installer leaves boot policy unchanged.
 
 ### Install with Scoop
 
@@ -57,30 +57,24 @@ Run these commands in the guest with [Scoop](https://scoop.sh/) installed.
 ~~~powershell
 scoop bucket add zstd-drive https://github.com/rainxh11/zstd-drive
 scoop install zstd-drive/zstd-drive
-scoop prefix zstd-drive
+ZstdDrive
 ~~~
 
-Scoop verifies the archive, adds the `ZstdDrive` command and creates a Start menu shortcut. **Driver setup is separate.** Copy `ZdFilter.sys` and `guest-driver.ps1` from the directory printed by `scoop prefix` into a fresh administrator-controlled folder in the guest. This keeps the signed driver outside Scoop's version directories. Continue with [guest driver setup](#guest-driver-setup).
+Scoop installs the app and creates a Start menu shortcut. **Click Connect filter and approve the administrator prompt.** The app handles installation and startup of the bundled filter. No separate driver download, Windows SDK or signing script is needed.
 
-If the bucket is already registered, use `scoop update` to refresh it. Before running `scoop update zstd-drive` or `scoop uninstall zstd-drive`, follow the [removal steps](#restore-and-recover) and exit the dashboard from the tray.
+For an existing installation, [restore and remove](#restore-and-recover) the previous filter and exit the dashboard from the tray first. Then run `scoop update` followed by `scoop update zstd-drive`.
 
 ### Install from the ZIP
 
-Download the [Windows x64 ZIP](https://github.com/rainxh11/zstd-drive/releases/download/v0.3.2/ZstdDrive-0.3.2-windows-x64.zip) and compare its SHA-256 with [SHA256SUMS.txt](https://github.com/rainxh11/zstd-drive/releases/download/v0.3.2/SHA256SUMS.txt). Extract it into a fresh administrator-controlled folder in the guest.
+Download the [Windows x64 ZIP](https://github.com/rainxh11/zstd-drive/releases/download/v0.3.3/ZstdDrive-0.3.3-windows-x64.zip) and compare its SHA-256 with [SHA256SUMS.txt](https://github.com/rainxh11/zstd-drive/releases/download/v0.3.3/SHA256SUMS.txt). Extract it into a fresh administrator-controlled folder in the guest.
 
-### Guest driver setup
+### Connect the filter
 
-Place the matching x64 Windows SDK [SignTool](https://learn.microsoft.com/en-us/windows/win32/seccrypto/signtool) files `signtool.exe` and `mssign32.dll` beside `guest-driver.ps1`. Install the [Visual C++ v14 x64 runtime](https://aka.ms/vc14/vc_redist.x64.exe) if needed.
+Open **ZstdDrive** and choose **Connect filter**. Approve Windows elevation. The worker installs its embedded image under `%SystemRoot%\System32\drivers\ZdFilter.sys` and registers the demand-start `ZdFilter` service if missing. It starts the matching stopped filter or connects to an already running filter. The service stays outside Scoop's version directories. After a reboot, click **Connect filter** again.
 
-Open elevated **Windows PowerShell 5.1** in the folder containing the driver. The following command verifies the unsigned 0.3.2 driver, signs the guest copy, loads the demand-start `ZdFilter` service and removes the temporary signing key and certificate.
+Choose **Folders → Add folder** to select disposable test files. If Windows blocks the test signature, use a properly configured test VM. The app does not change Secure Boot, test signing or trusted roots. Install the [Visual C++ v14 x64 runtime](https://aka.ms/vc14/vc_redist.x64.exe) if needed.
 
-~~~powershell
-.\guest-driver.ps1 -ExpectedHash D851080A1F3A97675CAD7009B10110C80A0AEA9F192B4887C626042E6FF5D6FC
-~~~
-
-Launch **ZstdDrive** from Start or run `ZstdDrive.exe` from the extracted ZIP. Choose **Connect filter**, approve the worker prompt, then select **Folders → Add folder**. Use a folder containing copies of test files. Closing the dashboard leaves the worker running. After a reboot, load the installed service with `fltmc.exe load ZdFilter` and reconnect the worker.
-
-The [package guide](ntfs/START-HERE.md) covers the full setup and removal sequence.
+See the [package guide](ntfs/START-HERE.md) for removal and recovery. The automatic installer in 0.3.3 has not been runtime-tested. Benchmarks and validation records refer to earlier builds.
 
 ## Choose what gets compressed
 
@@ -112,7 +106,7 @@ The driver shares a **512 MiB decompressed-block cache** across handles by defau
 
 </details>
 
-**Compatibility.** Version 0.3.2 targets buffered file I/O. Memory mapping is blocked on indexed handles. Renaming through those handles, unbuffered access, competing writers and byte-range locking have limitations. Index publication and changes to NTFS file length are separate operations. Read the [storage and I/O details](ntfs/README.md#random-access) before choosing a workload.
+**Compatibility.** Version 0.3.3 targets buffered file I/O. Memory mapping is blocked on indexed handles. Renaming through those handles, unbuffered access, competing writers and byte-range locking have limitations. Index publication and changes to NTFS file length are separate operations. Read the [storage and I/O details](ntfs/README.md#random-access) before choosing a workload.
 
 ## Desktop and tray
 
@@ -141,9 +135,9 @@ The [Hyper-V validation record](ntfs/VALIDATION.md) includes cache eviction, ove
 
 Compressed data lives in the file's `:ZstdDrive.030` NTFS alternate stream. The main stream is sparse and a reparse tag identifies the format. **Never delete the tag or strip alternate streams.** Restore files before moving them outside a selected folder, changing drive letters, copying them to another filesystem or using backup software that omits streams.
 
-- **Normal removal** — Choose **Folders → Remove → Restore and remove** for each folder. Verify the restored contents, remove the Explorer integration and disconnect the worker. Only then unload and remove the service with `fltmc.exe unload ZdFilter` and `sc.exe delete ZdFilter` in elevated guest PowerShell.
+- **Normal removal** — Choose **Folders → Remove → Restore and remove** for each folder. Verify the restored contents, remove the Explorer integration and disconnect the worker. Only then unload and remove the service with `fltmc.exe unload ZdFilter` and `sc.exe delete ZdFilter` in elevated guest PowerShell. Remove the installed file only if it matches the package hash in `IMAGES.txt`.
 - **Worker unavailable** — Preserve the entire VHDX. Reconnect the worker or use [offline recovery](ntfs/README.md#recovery) on a copy with enough space for the restored contents. The recovery command works with the filter unloaded.
-- **Coming from 0.2.x** — Before updating through Scoop, use the [matching legacy tools](https://github.com/rainxh11/zstd-drive/releases/tag/v0.2.1) to export and verify your `.zdrive` data. Version 0.3.2 cannot open those containers.
+- **Coming from 0.2.x** — Before updating through Scoop, use the [matching legacy tools](https://github.com/rainxh11/zstd-drive/releases/tag/v0.2.1) to export and verify your `.zdrive` data. Version 0.3.3 cannot open those containers.
 
 ## Build and test
 
@@ -157,6 +151,6 @@ cargo build --manifest-path ntfs\Cargo.toml --release --locked
 .\ntfs\package.ps1
 ~~~
 
-The build produces unsigned images. The [Hyper-V harness](ntfs/README.md#automated-hyper-v-run) signs and loads only the guest copy. The older root workspace and virtual-drive packaging scripts remain available for legacy development.
+Packaging signs a copy of the filter with a temporary build key and embeds it in the worker. The [Hyper-V harness](ntfs/README.md#automated-hyper-v-run) loads only the guest copy. The older root workspace and virtual-drive packaging scripts remain available for legacy development.
 
-ZstdDrive is licensed under [GPLv3](LICENSE). The Windows ZIP includes dependency and font notices. The [matching source archive](https://github.com/rainxh11/zstd-drive/releases/download/v0.3.2/ZstdDrive-0.3.2-source.zip) includes the build and test scripts.
+ZstdDrive is licensed under [GPLv3](LICENSE). The Windows ZIP includes dependency and font notices. The [matching source archive](https://github.com/rainxh11/zstd-drive/releases/download/v0.3.3/ZstdDrive-0.3.3-source.zip) includes the build and test scripts.

@@ -1,46 +1,34 @@
-# ZstdDrive 0.3.2 for Windows x64
+# ZstdDrive 0.3.3 for Windows x64
 
-ZstdDrive compresses files in selected NTFS folders. The desktop app, elevated worker and Rust minifilter belong together. This package cannot open a legacy `.zdrive` container.
+## Connect the filter
 
-**Test VM only.** Use a disposable, single-user Windows 11 x64 Hyper-V guest named `ZDRIVE-LAB` and a separate NTFS scratch disk. Keep independent backups. The driver is unsigned in the ZIP and uses experimental identifiers. The guest must already have Secure Boot off and test signing enabled. These settings reduce protection. The scripts do not change them. Do not load the driver on your host.
+1. Use a disposable Windows 11 x64 VM with an NTFS scratch disk and independent backups. Windows must already permit test-signed drivers. The app does not change Secure Boot, test signing or trusted roots.
+2. Install through Scoop or extract the complete ZIP. If needed, install the x64 Visual C++ v14 runtime.
+3. Launch **ZstdDrive** and click **Connect filter**. Approve the Windows administrator prompt. The worker installs the embedded test-signed minifilter if it is missing, starts it if stopped, then connects. No SDK, manual signing or setup script is needed.
+4. Choose **Folders → Add folder** and select disposable test files. Use **Settings** for compression threads, the cache and Explorer integration. Closing the dashboard hides it in the tray. After a reboot, click **Connect filter** again.
 
-## Upgrade from an earlier 0.3.x version
+Windows may reject a test signature. If that happens, use a test VM with Secure Boot off and test signing enabled, then reboot the guest. Those settings reduce boot protection. Do not weaken the host's protections. This is not a Microsoft production-signed driver.
 
-Restore your test folders and remove the old service using the removal steps below before installing in a fresh directory. Use the new worker and dashboard together. Existing two-list policies are converted to a single effective rule.
+## Upgrade and removal
 
-## Start in the guest
+Before upgrading from an earlier version, use **Restore and remove** on every selected folder. Verify the restored files. Remove the Explorer integration, disconnect the worker, and exit from the tray. If you previously installed the driver manually, remove that service before using automatic setup.
 
-1. Compare the ZIP hash with the release's SHA256SUMS.txt before extracting. Extract into a new administrator-controlled directory. Keep the files together.
-2. Install the x64 Visual C++ v14 runtime if needed. Copy the matching x64 Windows SDK `signtool.exe` and `mssign32.dll` from the SDK bin directory into the extracted directory. Those Microsoft files are not bundled.
-3. From that directory in elevated Windows PowerShell 5.1, verify the hashes in `IMAGES.txt`. Then run the following commands.
-
-~~~powershell
-Get-FileHash .\ZstdDrive.exe, .\ZdFilter.sys
-.\guest-driver.ps1 -ExpectedHash ((Get-FileHash .\ZdFilter.sys).Hash)
-.\ZstdDrive.exe
-~~~
-
-The installer signs the guest copy of the image, temporarily trusts its certificate, creates the demand-start ZdFilter service and loads it. It removes the temporary certificate and private key. Keep the original ZIP for a fresh unsigned copy.
-
-4. Choose **Connect filter** and approve the worker prompt. In **Folders**, choose **Add folder** and select disposable test data. The worker scans existing files and processes eligible new files after writes. Use **Settings → Acrylic opacity** to adjust the background or switch to a solid color. Closing the window hides the dashboard in the notification area. Right-click its icon for shortcuts or **Exit ZstdDrive**. Exiting leaves the worker running. After reboot, load the installed filter with `fltmc.exe load ZdFilter` and reconnect the worker.
-5. **Settings** controls the shared cache, compression threads, global extensions and Explorer integration. Choose **Compress only** or **Exclude**. Use **Folders → Extension rules** to override the global rule for a selected root. **Benchmark** writes, verifies and removes temporary files.
-
-## Restore before removal
-
-Ordinary access requires both the filter and the worker. The compressed data lives in the file's NTFS alternate stream. Removing the tag, losing the stream or copying a placeholder with a tool that ignores streams can destroy data. Restore before moving files out of a root, changing drive letters, using memory-mapped access or uninstalling.
-
-Use **Restore and remove** on every root and check the restored contents. Remove the Explorer integration and disconnect the worker. Only after confirming no tagged files remain, run these commands in elevated guest PowerShell.
+The application creates a demand-start service named `ZdFilter` and places its bundled image at `%SystemRoot%\System32\drivers\ZdFilter.sys`. Once you have restored all files, unload and delete the ZstdDrive service from an elevated guest console. Skip the unload step if the filter is stopped.
 
 ~~~powershell
 fltmc.exe unload ZdFilter
 sc.exe delete ZdFilter
 ~~~
 
-If normal access fails, preserve the entire VHDX. Stop the worker and run recovery on a copy with enough free space. This mode works with the driver unloaded.
+After successful removal, delete the installed driver file only if it matches the ZdFilter.sys hash in this package's IMAGES.txt. Do not delete another installation's driver.
+
+## Recovery
+
+Tagged files need the driver and worker for ordinary access. Do not remove the reparse tag, strip alternate streams or copy placeholders outside the managed folders. Memory mapping is unsupported. If the driver is unavailable, preserve the original VHDX, stop the worker and run recovery on a copy with sufficient space.
 
 ~~~powershell
 $p = Start-Process .\ZstdDrive.exe -ArgumentList '--recover','"R:\selected"' -WindowStyle Hidden -Wait -PassThru -RedirectStandardError .\recover-errors.txt
 if ($p.ExitCode) { Get-Content .\recover-errors.txt }
 ~~~
 
-Replace the sample path with your folder. See the [versioned guide](https://github.com/rainxh11/zstd-drive/blob/v0.3.2/ntfs/README.md) for I/O limits and the [validation record](https://github.com/rainxh11/zstd-drive/blob/v0.3.2/ntfs/VALIDATION.md) for tested workloads. The guest test scripts are for a separate clean extraction with an unused R drive letter and no installed filter.
+Replace the example path with your folder. See the [versioned guide](https://github.com/rainxh11/zstd-drive/blob/v0.3.3/ntfs/README.md) for I/O limits. Automatic installation in this release has not been runtime-tested.

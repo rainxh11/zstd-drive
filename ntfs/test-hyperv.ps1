@@ -2,8 +2,7 @@
 [CmdletBinding()]
 param(
     [Parameter(Mandatory)][pscredential]$Credential,
-    [string]$VMName='ZDrive-Tiny11',
-    [string]$Kit='C:\Program Files (x86)\Windows Kits\10\bin\10.0.26100.0\x64'
+    [string]$VMName='ZDrive-Tiny11'
 )
 $ErrorActionPreference='Stop'
 $vm=Get-VM -Name $VMName
@@ -12,7 +11,7 @@ $run='NTFS-'+[guid]::NewGuid()
 $local=(New-Item -ItemType Directory -Path "$PSScriptRoot\target\$run").FullName
 $dest="C:\ZDriveLab\$run"
 Write-Output "Guest evidence $local"
-$sys="$PSScriptRoot\filter\target\release\ZdFilter.sys"
+$sys="$PSScriptRoot\filter\target\release\ZdFilter.signed.sys"
 $app="$PSScriptRoot\target\release\ZstdDrive.exe"
 $s=New-PSSession -VMId $vm.Id -Credential $Credential
 try{
@@ -22,8 +21,9 @@ try{
         $null=New-Item -ItemType Directory $p
         (Get-CimInstance Win32_OperatingSystem).LastBootUpTime
     } -ArgumentList $dest
-    foreach($file in @($sys,$app,"$PSScriptRoot\guest-test.ps1","$PSScriptRoot\guest-cache.ps1","$PSScriptRoot\guest-driver.ps1","$Kit\signtool.exe","$Kit\mssign32.dll","$env:WINDIR\System32\vcruntime140.dll")){
-        Copy-Item -LiteralPath $file -Destination $dest -ToSession $s
+    foreach($file in @($sys,$app,"$PSScriptRoot\guest-test.ps1","$PSScriptRoot\guest-cache.ps1","$env:WINDIR\System32\vcruntime140.dll")){
+        $target=if($file -eq $sys){"$dest\ZdFilter.sys"}else{$dest}
+        Copy-Item -LiteralPath $file -Destination $target -ToSession $s
     }
     Invoke-Command -Session $s {
         param($p,$h,$exeHash)

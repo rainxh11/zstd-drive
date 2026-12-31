@@ -3192,7 +3192,7 @@ dependencies = [
 
 [[package]]
 name = "zd-folders"
-version = "0.3.2"
+version = "0.3.3"
 dependencies = [
  "anyhow",
  "blake3",
@@ -3218,7 +3218,7 @@ dependencies = [
 
 [[package]]
 name = "zd-wire"
-version = "0.3.2"
+version = "0.3.3"
 
 [[package]]
 name = "zerocopy"

@@ -1,4 +1,4 @@
-# ZstdDrive 0.3.2
+# ZstdDrive 0.3.3
 
 This x64 lab build works directly on selected local NTFS directories. It has its own Cargo workspace and executable. The 0.2.x virtual drive code, WinFsp, GPU codecs and DirectStorage are outside this build.
 
@@ -49,11 +49,12 @@ Run from the repository root in PowerShell 7 with the x64 MSVC build tools, Wind
 cargo test --manifest-path ntfs\Cargo.toml --release --locked
 cargo build --manifest-path ntfs\Cargo.toml --release --locked
 .\ntfs\build-filter.ps1
+.\ntfs\package.ps1
 ~~~
 
 The driver script uses the extracted Microsoft.Windows.WDK.x64 10.0.26100.6584 package in `target\winfsp-lab\wdk`. For a fresh checkout, download and verify the same WDK package as in [the WDK setup instructions](../winfsp/README.md#build-from-the-repository-root) and pass its extracted directory to `-Wdk`. Only the WDK package is needed from those instructions.
 
-Outputs are `ntfs\target\release\ZstdDrive.exe` and the unsigned `ntfs\filter\target\release\ZdFilter.sys`. Building does not sign, install or load the filter.
+The link step produces an unsigned image. The package step uses Windows SDK SignTool and a temporary non-exportable certificate to test-sign a copy, deletes the private key and rebuilds the executable with the signed bytes embedded. The signed image is also included in the ZIP. Building never installs a driver or trusted root. A standalone Cargo build without the signed image cannot perform first-time installation.
 
 ## Automated Hyper-V run
 
@@ -63,15 +64,16 @@ The [cache and policy tests](guest-cache.ps1) run as part of the guest workload.
 .\ntfs\test-hyperv.ps1 -Credential (Get-Credential)
 ~~~
 
-The harness copies the two images, SDK signing tools, VC runtime and scripts over PowerShell Direct. [The guest test](guest-test.ps1) signs the guest copy with a temporary, nonexportable key and uses a new 2 GiB dynamic VHDX. It checks the image identity, bus, size, raw state and system/boot flags before initializing the disk. It detaches the disk, removes the test service and leaves the evidence and scratch VHDX in a unique guest directory. Host logs are under `ntfs\target\NTFS-*`. See [validation](VALIDATION.md).
+The harness copies the matching signed filter, worker, VC runtime and scripts over PowerShell Direct. [The guest test](guest-test.ps1) installs the bundled test-signed filter and uses a new 2 GiB dynamic VHDX. It checks the image identity, bus, size, raw state and system/boot flags before initializing the disk. It detaches the disk, removes the test service and leaves the evidence and scratch VHDX in a unique guest directory. Host logs are under `ntfs\target\NTFS-*`. See [validation](VALIDATION.md).
 
 ## Interactive use in the guest
 
-1. In a fresh administrator-controlled guest directory, put the unsigned driver, the app, [guest-driver.ps1](guest-driver.ps1), x64 SDK signtool.exe and mssign32.dll. Install the x64 VC runtime or place vcruntime140.dll alongside the app.
-2. In elevated guest Windows PowerShell, run `.\guest-driver.ps1 -ExpectedHash <unsigned SHA256 from the build>`. This signs only the guest copy, creates the demand-start service and loads it. The script removes the temporary certificate and key. Use a fresh copy for a new installation.
-3. Run ZstdDrive. Choose **Connect filter** to start the elevated worker. Use **Folders** to add an NTFS test directory. **Settings** controls worker count, the global extension rule and the current user's Explorer directory verb. On Windows 11 the **Zstd Compressable** command may appear under **Show more options**.
+1. Install the complete Scoop package or extract the release ZIP in an isolated VM configured for test signing. No SDK or manual signing is required.
+2. Launch **ZstdDrive** and click **Connect filter**. Approve the administrator prompt. The elevated worker installs the embedded image when missing, starts the stopped service, then opens the communication port. Windows boot policy stays unchanged.
+3. Add a disposable folder under **Folders**. Settings controls thread count, the global extension rule, acrylic and Explorer integration.
+
 4. **Overview** shows logical throughput over one, five or sixty minutes. Current and peak use samples observed while the dashboard is open. Active averages divide logical bytes by time spent processing files. The cumulative payload reduction excludes filesystem metadata and includes repeated operations. **Benchmark** measures flushed writes, verified compression and a full sequential read, with three 16 MiB passes per thread count. It compares one thread with the configured count and verifies all read bytes. The offset panel measures five paired plain and indexed files, including a flushed cross-block write. Counters measure logical bytes processed by the worker. A cache hit in the driver sends no worker request.
-5. Before leaving the guest, use **Restore and remove** for every folder, disconnect the worker, and remove the Explorer verb. After confirming no tagged files remain, run `fltmc.exe unload ZdFilter` and `sc.exe delete ZdFilter` in elevated guest PowerShell.
+5. Before leaving the guest, use **Restore and remove** for every folder, disconnect the worker, and remove the Explorer verb. After confirming no tagged files remain, run `fltmc.exe unload ZdFilter` and `sc.exe delete ZdFilter` in elevated guest PowerShell. Follow [the removal guide](START-HERE.md) for the installed driver file.
 
 Settings, worker status and queued commands live in `%LOCALAPPDATA%\ZstdDrive\NTFS`. The worker trusts this per-user directory. Only use it in a disposable single-user lab. It does not start automatically after sign-out or reboot.
 

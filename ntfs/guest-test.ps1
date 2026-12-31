@@ -79,8 +79,10 @@ try{
     }finally{Run-App @('--remove-shell')}
     if(Test-Path $shell){throw 'Explorer registration still present'}
     Step 'Explorer directory verb installed, checked and removed'
-    Step "Secure Boot off, test signing on. Unsigned SHA256 $ExpectedHash"
-    & "$PSScriptRoot\guest-driver.ps1" -ExpectedHash $ExpectedHash
+    Step "Secure Boot off, test signing on. Packaged SHA256 $ExpectedHash"
+    $installed=Join-Path ([Environment]::SystemDirectory) "drivers\ZdFilter.sys"
+    if(Test-Path $installed){throw "Existing driver file"}
+    Run-App @("--install-filter")
     $created=$true
     $loaded=$true
     Step 'Filter loaded, no automatic attachments'
@@ -203,5 +205,6 @@ finally{
     if($attached){Dismount-DiskImage -ImagePath $image | Out-Null}
     if($loaded){fltmc.exe unload ZdFilter;if($LASTEXITCODE){throw 'Unload failed'}}
     if($created){sc.exe delete ZdFilter;if($LASTEXITCODE){throw 'Delete failed'}}
-    Step 'Detached, driver removed, temporary key removed'
+    if($created -and (Test-Path $installed) -and (Digest $installed) -eq $ExpectedHash){Remove-Item -LiteralPath $installed}
+    Step 'Detached and removed the bundled driver'
 }

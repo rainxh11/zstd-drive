@@ -1,4 +1,4 @@
-# Package already-built x64 images. Does not load, sign or install the driver.
+# Test-sign the x64 filter and build its matching desktop worker. No installation.
 [CmdletBinding()]
 param([string]$Out="$PSScriptRoot\..\artifacts")
 $ErrorActionPreference='Stop'
@@ -9,12 +9,17 @@ $versions=@(foreach($part in 'app','filter','wire'){
 })
 if(!$versions[0] -or @($versions|Sort-Object -Unique).Count -ne 1){throw 'Mismatched package versions'}
 $version=$versions[0]
+& powershell.exe -NoProfile -File "$PSScriptRoot\sign-filter.ps1"
+if($LASTEXITCODE){throw "Driver signing failed"}
+. "$root\scripts\dev.ps1"
+cargo build --manifest-path "$PSScriptRoot\Cargo.toml" --locked --release
 $name="ZstdDrive-$version-windows-x64"
 $dir=(New-Item -Type Directory -Path "$Out\v$version" -Force).FullName
 $stage=(New-Item -Type Directory -Path "$dir\$name").FullName
 $notices=(New-Item -Type Directory -Path "$stage\notices").FullName
-Copy-Item -LiteralPath "$PSScriptRoot\target\release\ZstdDrive.exe","$PSScriptRoot\filter\target\release\ZdFilter.sys","$root\LICENSE" -Destination $stage
-foreach($file in 'guest-driver.ps1','guest-cache.ps1','guest-test.ps1','START-HERE.md'){
+Copy-Item -LiteralPath "$PSScriptRoot\target\release\ZstdDrive.exe","$root\LICENSE" -Destination $stage
+Copy-Item -LiteralPath "$PSScriptRoot\filter\target\release\ZdFilter.signed.sys" -Destination "$stage\ZdFilter.sys"
+foreach($file in 'guest-cache.ps1','guest-test.ps1','START-HERE.md'){
     Copy-Item -LiteralPath "$PSScriptRoot\$file" -Destination $stage
 }
 if((Get-Item "$stage\ZstdDrive.exe").VersionInfo.ProductVersion -ne $version){throw 'Unexpected executable version'}

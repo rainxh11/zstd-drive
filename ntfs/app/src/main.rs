@@ -4,6 +4,7 @@ mod chart;
 mod chrome;
 mod codec;
 mod desktop;
+mod driver;
 mod engine;
 mod gui;
 mod offsets;
@@ -33,7 +34,11 @@ fn run() -> Result<()> {
             println!("{}", storage::inspect(std::path::Path::new(path))?);
             Ok(())
         }
-        [op, path] if op == "--serve" => engine::run(&PathBuf::from(path)),
+        [op, path] if op == "--serve" => {
+            driver::ensure_loaded()?;
+            engine::run(&PathBuf::from(path))
+        }
+        [op] if op == "--install-filter" => driver::ensure_loaded(),
         [op, path] if op == "--recover" => engine::recover(&PathBuf::from(path)),
         [op, path] if op == "--flag" => gui::show(Some(std::path::Path::new(path))),
         [] => gui::show(None),

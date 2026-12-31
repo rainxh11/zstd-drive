@@ -40,6 +40,9 @@ pub fn start(dir: &Path) -> Result<()> {
             SW_HIDE,
         )
     };
-    ensure!(result as usize > 32, "Windows did not start the worker");
+    ensure!(
+        result as usize > 32,
+        "Administrator approval is required to install or start ZdFilter and connect."
+    );
     Ok(())
 }
