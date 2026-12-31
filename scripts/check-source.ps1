@@ -23,7 +23,7 @@ try {
     if($LASTEXITCODE -or (Compare-Object $hits $samples)){throw 'Check .gitignore against release exclusions'}
     $assets=@(
         'assets/logo.png','assets/screenshots/overview.png','assets/screenshots/folders.png',
-        'assets/screenshots/settings.png','assets/screenshots/benchmark.png',
+        'assets/screenshots/settings.png','assets/screenshots/benchmark.png','assets/screenshots/tray.png',
         'ui-design-system/tray/ZstdDrive-tray.ico','ui-design-system/tray/ZstdDrive-tray.png',
         'ui-design-system/fonts/Geist/Geist.ttf',
         'ui-design-system/fonts/JetBrainsMono/JetBrainsMonoNerdFontMono-Regular.ttf'

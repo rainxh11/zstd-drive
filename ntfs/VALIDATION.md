@@ -1,3 +1,26 @@
+# ZstdDrive 0.3.2 validation
+
+The release ZIP passed the [Hyper-V workload](guest-test.ps1) on 31 December 2026. The test used a fresh 2 GiB NTFS VHDX on the original Windows 11 x64 guest, backed by a Samsung 990 PRO 1 TB NVMe SSD. The host never loaded the driver. The guest stayed on the same boot and the harness detached the scratch disk, removed the service and deleted the temporary signing key.
+
+| Tested artifact | SHA-256 |
+| --- | --- |
+| Windows x64 ZIP | `10613BA05F440124D0E7DA9A24C55510267A1F6EBF7C8C1150AA85AD77511B18` |
+| ZstdDrive.exe | `677611DAF378C27EEEBA6DA56A666A37F21629704D6F60B50652AD2D09ABE9C8` |
+| ZdFilter.sys before signing | `D851080A1F3A97675CAD7009B10110C80A0AEA9F192B4887C626042E6FF5D6FC` |
+| Guest-signed ZdFilter.sys | `1FF37C3A0A073AC47884B7244B24C211C19F9EBA784824B1A9B6AF6D983E32B6` |
+
+## Windows interface
+
+The dashboard and tray menu were exercised separately on the Windows desktop in an isolated profile. The [tray smoke check](tray-test.ps1) sends native window messages. It checked caption and resize hit regions, double-click maximize and restore, minimizing, close to tray, relaunch, Explorer folder handoff, taskbar recreation, the custom tool window, disabled Scan, Escape, repeat invocation, Settings, an online scan request and Exit. It used a synthetic heartbeat and tray callbacks rather than a physical click in Explorer. The release caption controls also passed individual pointer checks.
+
+A controlled red/blue backdrop test exposed an opaque presentation path during development. DirectComposition then preserved the tint over both colors and blurred a striped test surface. The solid setting produced the same background color with both surfaces. The README captures show the release UI over a controlled background with recorded guest telemetry. The interactive UI was tested on the host, while the extracted worker and filter were tested in the guest.
+
+## Storage results
+
+The [0.3.2 measurements](../assets/benchmarks/0.3.2.json) use the same buffered test methods detailed below. Cache-off and warmed medians were 143.73 µs and 3.30 µs per read. All 5,120 warm requests avoided the worker. The paired 16 MiB trials measured 71.20 µs plain and 478.40 µs indexed for open and first read, 3.21 µs and 3.43 µs for nearby reads, 4.38 µs and 186.49 µs for scattered reads, and 2,794.70 µs and 8,541.80 µs for open, write and flush.
+
+The guest also passed 60 overwrite rounds, 32 writes with three racing readers, 6,000 reads during cache reconfiguration, folder inheritance and overrides, append, shrink and growth, restart, VHDX reattachment and recovery with the driver unloaded. These are isolated test results. Production signing, broad hardware coverage and memory mapping remain outside this validation.
+
 # ZstdDrive 0.3.1 validation
 
 On 31 December 2026 the Windows x64 release archive passed the [guest suite](guest-test.ps1) in an isolated Windows 11 Hyper-V guest. The test verified the copied ZIP, extracted it in a new folder, checked both binary hashes, signed only the guest driver and attached it to a fresh NTFS scratch VHDX. The guest stayed on the same boot. The harness detached the disk and removed the service, temporary certificate and private key. All four worker error logs were empty.

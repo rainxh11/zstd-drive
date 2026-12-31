@@ -1,5 +1,5 @@
 use super::{MUTED, WRITE, note};
-use eframe::egui::{style::HandleShape, *};
+use egui::{style::HandleShape, *};
 
 const MAX: usize = 32;
 
@@ -26,7 +26,7 @@ pub fn control(ui: &mut Ui, threads: &mut usize, effective: usize) {
         })
         .inner;
 
-    let rail = slider(ui, &mut value).labelled_by(heading);
+    let rail = slider(ui, &mut value, 1..=MAX).labelled_by(heading);
     if rail.changed() {
         *threads = value;
     }
@@ -49,7 +49,11 @@ pub fn control(ui: &mut Ui, threads: &mut usize, effective: usize) {
     );
 }
 
-fn slider(ui: &mut Ui, value: &mut usize) -> Response {
+pub(super) fn slider(
+    ui: &mut Ui,
+    value: &mut usize,
+    range: std::ops::RangeInclusive<usize>,
+) -> Response {
     ui.scope(|ui| {
         ui.spacing_mut().slider_width = ui.available_width();
         ui.spacing_mut().slider_rail_height = 6.;
@@ -66,7 +70,7 @@ fn slider(ui: &mut Ui, value: &mut usize) -> Response {
             state.expansion = 1.;
         }
         let response = ui.add(
-            Slider::new(value, 1..=MAX)
+            Slider::new(value, range)
                 .step_by(1.)
                 .smart_aim(false)
                 .handle_shape(HandleShape::Circle)

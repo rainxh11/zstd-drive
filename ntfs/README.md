@@ -1,4 +1,4 @@
-# ZstdDrive 0.3.1
+# ZstdDrive 0.3.2
 
 This x64 lab build works directly on selected local NTFS directories. It has its own Cargo workspace and executable. The 0.2.x virtual drive code, WinFsp, GPU codecs and DirectStorage are outside this build.
 
@@ -35,6 +35,8 @@ The [cache](filter/src/cache.rs) uses [least-recently-used eviction](wire/src/ca
 **Folders → Extension rules** applies one rule to a selected root and its subfolders. Leave **Use global rule** checked to inherit changes. Uncheck it to choose a folder-specific mode and list. Save the folder rules to apply. Removing the root removes its override. Flagged roots cannot overlap. A change triggers a rescan and leaves existing compressed files readable.
 
 When the worker or dashboard reads a 0.3.0 configuration with two lists, it resolves inherited folder lists first. If an include list was present, it subtracts any excluded extensions from that list. Otherwise it keeps the exclusion list. This preserves which files were eligible at migration time. Use the updated dashboard and worker together.
+
+**Appearance** — The dashboard and its keyboard-accessible tray popup use Direct3D 11 and DirectComposition for presentation. The dashboard has a 44 DIP draggable caption and its own window controls. Its default acrylic tint is 78%, with a 90% minimum on the menu. **Save appearance** stores the opacity and reduced-transparency preference in `appearance.json` beside the worker settings. Windows contrast and transparency preferences take priority. The D3D renderer is for the GUI only. The Zstd codec remains on the CPU.
 
 **System tray** — Closing the dashboard hides it. Click the notification icon or launch ZstdDrive again to reopen it. Right-click to view worker status, open a page, add a folder, scan or exit the dashboard. The worker remains available after exiting. The [tray smoke test](tray-test.ps1) runs in an isolated desktop profile.
 

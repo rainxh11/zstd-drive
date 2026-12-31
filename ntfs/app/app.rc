@@ -1,7 +1,7 @@
 101 ICON "../../ui-design-system/tray/ZstdDrive-tray.ico"
 1 VERSIONINFO
-FILEVERSION 0,3,1,0
-PRODUCTVERSION 0,3,1,0
+FILEVERSION 0,3,2,0
+PRODUCTVERSION 0,3,2,0
 FILEOS 0x40004
 FILETYPE 1
 BEGIN
@@ -10,10 +10,10 @@ BEGIN
   BLOCK "040904b0"
   BEGIN
    VALUE "FileDescription", "ZstdDrive NTFS folders"
-   VALUE "FileVersion", "0.3.1"
+   VALUE "FileVersion", "0.3.2"
    VALUE "OriginalFilename", "ZstdDrive.exe"
    VALUE "ProductName", "ZstdDrive"
-   VALUE "ProductVersion", "0.3.1"
+   VALUE "ProductVersion", "0.3.2"
   END
  END
  BLOCK "VarFileInfo"

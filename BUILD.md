@@ -1,6 +1,6 @@
 # Build from source
 
-For ZstdDrive 0.3.1, follow the [NTFS app and minifilter build guide](ntfs/README.md#build-on-windows). The commands below build the legacy virtual drive.
+For ZstdDrive 0.3.2, follow the [NTFS app and minifilter build guide](ntfs/README.md#build-on-windows). The commands below build the legacy virtual drive.
 
 ## Legacy 0.2.x build
 

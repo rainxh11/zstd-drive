@@ -1,11 +1,12 @@
 //! Windows notification icon for the interactive dashboard. CLI and worker
 //! invocations never create a window or participate in activation.
+#[path = "tray_menu.rs"]
+mod popup;
 use crate::{
     chart::{count, decimal},
     engine::Stats,
 };
-use eframe::{CreationContext, egui};
-use raw_window_handle::{HasWindowHandle, RawWindowHandle};
+
 use std::{
     cell::{Cell, RefCell},
     os::windows::io::{FromRawHandle, OwnedHandle},
@@ -16,7 +17,7 @@ use std::{
     time::{Duration, Instant},
 };
 use windows_sys::Win32::{
-    Foundation::{ERROR_ALREADY_EXISTS, GetLastError, HWND, POINT},
+    Foundation::{ERROR_ALREADY_EXISTS, GetLastError, HWND},
     System::{LibraryLoader::GetModuleHandleW, Threading::CreateMutexW},
     UI::{
         HiDpi::{GetDpiForWindow, GetSystemMetricsForDpi},
@@ -202,7 +203,9 @@ struct Window {
     active: Cell<bool>,
     exiting: Cell<bool>,
     explained: Cell<bool>,
-    in_menu: Cell<bool>,
+    menu: RefCell<Option<Rc<popup::Menu>>>,
+    menu_request: Cell<Option<usize>>,
+    emblem: egui::TextureHandle,
     summary: RefCell<Summary>,
     pending: RefCell<Vec<Action>>,
 }
@@ -254,9 +257,6 @@ impl Window {
     fn hide(&self) {
         unsafe {
             ShowWindow(self.hwnd, SW_HIDE);
-            // Hidden winit windows do not receive ordinary redraws. Keep
-            // the existing dashboard poll and rate sampler alive at 1 Hz.
-            SetTimer(self.hwnd, ID, 1000, None);
         }
         if !self.explained.replace(true) {
             let mut data = self.data();
@@ -276,8 +276,8 @@ impl Window {
         }
     }
     fn show(&self) {
+        self.dismiss_menu();
         unsafe {
-            KillTimer(self.hwnd, ID);
             ShowWindow(
                 self.hwnd,
                 if IsIconic(self.hwnd) != 0 {
@@ -294,13 +294,30 @@ impl Window {
         self.pending.borrow_mut().push(action);
         self.show();
     }
-    fn menu(&self, point: usize) {
-        if self.in_menu.replace(true) {
+    fn dismiss_menu(&self) {
+        let menu = self.menu.borrow_mut().take();
+        if let Some(menu) = menu {
+            menu.hide();
+            self.ctx.request_repaint_of(egui::ViewportId::ROOT);
+            unsafe {
+                PostMessageW(self.hwnd, WM_PAINT, 0, 0);
+            }
+        }
+    }
+    fn toggle_menu(&self, point: usize) {
+        if self.menu.borrow().is_some() {
+            self.dismiss_menu();
             return;
         }
+        self.menu_request.set(Some(point));
+        self.ctx.request_repaint_of(egui::ViewportId::ROOT);
+        unsafe {
+            PostMessageW(self.hwnd, WM_PAINT, 0, 0);
+        }
+    }
+    fn choose(&self, selected: usize) {
+        self.dismiss_menu();
         let info = self.summary.borrow().clone();
-        let selected = unsafe { popup(self.hwnd, point, &info) };
-        self.in_menu.set(false);
         match selected {
             OPEN => self.queue(Action::Tab(0)),
             FOLDERS => self.queue(Action::Tab(1)),
@@ -311,93 +328,14 @@ impl Window {
             EXIT => {
                 self.exiting.set(true);
                 unsafe {
-                    // eframe finishes a close on the next paint, even hidden.
+                    // Bypass the hide-to-tray handler for explicit Exit.
                     PostMessageW(self.hwnd, WM_CLOSE, 0, 0);
-                    PostMessageW(self.hwnd, WM_PAINT, 0, 0);
                 }
             }
             _ => unsafe {
                 Shell_NotifyIconW(NIM_SETFOCUS, &self.data());
             },
         }
-    }
-}
-
-unsafe fn popup(hwnd: HWND, location: usize, info: &Summary) -> usize {
-    // TrackPopupMenu takes a physical screen position. A keyboard activation
-    // can supply (-1,-1), in which case ask the shell for the actual anchor.
-    unsafe {
-        let menu = CreatePopupMenu();
-        if menu.is_null() {
-            return 0;
-        }
-        let item = |id: usize, flags: u32, text: &str| {
-            AppendMenuW(menu, flags, id, wide(text).as_ptr());
-        };
-        item(0, MF_GRAYED, &info.status.replace('&', "&&"));
-        if info.online {
-            item(0, MF_GRAYED, &info.throughput);
-            item(0, MF_GRAYED, &info.cache);
-        }
-        item(0, MF_SEPARATOR, "");
-        item(OPEN, MF_STRING, "&Open ZstdDrive");
-        item(FOLDERS, MF_STRING, "&Folders");
-        item(ADD, MF_STRING, "&Add folder…");
-        item(
-            SCAN,
-            if info.can_scan { MF_STRING } else { MF_GRAYED },
-            "&Scan now",
-        );
-        item(BENCH, MF_STRING, "&Benchmark");
-        item(SETTINGS, MF_STRING, "Se&ttings");
-        item(0, MF_SEPARATOR, "");
-        item(
-            EXIT,
-            MF_STRING,
-            if info.online {
-                "E&xit ZstdDrive (keep worker running)"
-            } else {
-                "E&xit ZstdDrive"
-            },
-        );
-        SetMenuDefaultItem(menu, OPEN as u32, 0);
-        let mut p = POINT {
-            x: location as i16 as i32,
-            y: (location >> 16) as i16 as i32,
-        };
-        if (p.x == -1 && p.y == -1) || location == 0 {
-            let id = NOTIFYICONIDENTIFIER {
-                cbSize: size_of::<NOTIFYICONIDENTIFIER>() as u32,
-                hWnd: hwnd,
-                uID: ID as u32,
-                ..Default::default()
-            };
-            let mut r = Default::default();
-            if Shell_NotifyIconGetRect(&id, &mut r) >= 0 {
-                p.x = r.right;
-                p.y = r.top;
-            } else {
-                GetCursorPos(&mut p);
-            }
-        }
-        SetForegroundWindow(hwnd);
-        let id = TrackPopupMenu(
-            menu,
-            TPM_RIGHTBUTTON
-                | TPM_RETURNCMD
-                | TPM_NONOTIFY
-                | TPM_RIGHTALIGN
-                | TPM_BOTTOMALIGN
-                | TPM_WORKAREA,
-            p.x,
-            p.y,
-            0,
-            hwnd,
-            null(),
-        );
-        PostMessageW(hwnd, WM_NULL, 0, 0);
-        DestroyMenu(menu);
-        id as usize
     }
 }
 
@@ -418,7 +356,7 @@ unsafe extern "system" fn receive(
                 if (l as u32 >> 16) == ID as u32 {
                     match l as u32 & 0xffff {
                         NIN_SELECT | NIN_KEYSELECT | NIN_BALLOONUSERCLICK => t.show(),
-                        WM_CONTEXTMENU => t.menu(w),
+                        WM_CONTEXTMENU => t.toggle_menu(w),
                         _ => {}
                     }
                 }
@@ -434,12 +372,6 @@ unsafe extern "system" fn receive(
             }
             WM_CLOSE if !t.exiting.get() && t.active.get() => {
                 t.hide();
-                return 0;
-            }
-            WM_TIMER if w == ID => {
-                unsafe {
-                    PostMessageW(hwnd, WM_PAINT, 0, 0);
-                }
                 return 0;
             }
             WM_NCDESTROY => {
@@ -458,19 +390,26 @@ unsafe extern "system" fn receive(
 }
 
 impl Tray {
-    pub fn new(cc: &CreationContext<'_>) -> Option<Self> {
-        let RawWindowHandle::Win32(handle) = cc.window_handle().ok()?.as_raw() else {
-            return None;
-        };
-        let hwnd = handle.hwnd.get() as HWND;
+    pub fn new(root: &crate::desktop::View, popup: &crate::desktop::View) -> Option<Self> {
+        let hwnd = root.hwnd;
         let t = Rc::new(Window {
             hwnd,
-            ctx: cc.egui_ctx.clone(),
+            ctx: root.ctx.clone(),
             taskbar_created: unsafe { RegisterWindowMessageW(wide("TaskbarCreated").as_ptr()) },
             active: Cell::new(false),
             exiting: Cell::new(false),
             explained: Cell::new(false),
-            in_menu: Cell::new(false),
+            menu: RefCell::new(None),
+            menu_request: Cell::new(None),
+            emblem: popup.ctx.load_texture(
+                "tray emblem",
+                crate::desktop::image(
+                    include_bytes!("../../../ui-design-system/tray/ZstdDrive-tray.png"),
+                    76,
+                )
+                .ok()?,
+                egui::TextureOptions::LINEAR,
+            ),
             summary: RefCell::new(Summary::new(false, &Stats::default(), [0.; 2])),
             pending: RefCell::new(Vec::new()),
         });
@@ -486,12 +425,39 @@ impl Tray {
         t.refresh();
         Some(Self(t))
     }
+    pub fn menu_open(&self) -> bool {
+        self.0.menu.borrow().is_some()
+    }
+    pub fn dismiss(&self) {
+        self.0.dismiss_menu()
+    }
+    pub fn place(&self, hwnd: HWND, tint: u8) {
+        let menu = self.0.menu.borrow().clone();
+        if let Some(m) = menu {
+            m.place(hwnd, tint);
+        }
+    }
+    pub fn draw_menu(&self, ctx: &egui::Context) {
+        let menu = self.0.menu.borrow().clone();
+        if let Some(m) = menu {
+            m.render(ctx, &self.0);
+        }
+    }
+    pub fn active(&self) -> bool {
+        self.0.active.get()
+    }
     pub fn update(&mut self, online: bool, stats: &Stats, live: [f64; 2]) -> Vec<Action> {
         let next = Summary::new(online, stats, live);
         if *self.0.summary.borrow() != next || !self.0.active.get() {
             self.0.summary.replace(next);
             self.0.refresh();
         }
+        if let Some(point) = self.0.menu_request.take() {
+            self.0
+                .menu
+                .replace(Some(Rc::new(popup::Menu::new(self.0.hwnd, point, online))));
+        }
+
         self.0.pending.take()
     }
 }
@@ -500,7 +466,6 @@ impl Drop for Tray {
         WINDOW.with(|s| s.borrow_mut().take());
         unsafe {
             if RemoveWindowSubclass(self.0.hwnd, Some(receive), ID) != 0 {
-                KillTimer(self.0.hwnd, ID);
                 if let Some((_, property)) = INSTANCE.get() {
                     RemovePropW(self.0.hwnd, property.as_ptr());
                 }

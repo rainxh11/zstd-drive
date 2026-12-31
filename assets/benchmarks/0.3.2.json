@@ -1,0 +1,65 @@
+{
+  "version": "0.3.2",
+  "environment": "Windows 11 x64 · Hyper-V · 2 GiB NTFS VHDX",
+  "host_storage": "Samsung SSD 990 PRO 1TB (NVMe)",
+  "zip_sha256": "10613BA05F440124D0E7DA9A24C55510267A1F6EBF7C8C1150AA85AD77511B18",
+  "cache": {
+    "read_bytes": 4096,
+    "blocks": 64,
+    "block_bytes": 65536,
+    "reads_per_pass": 1024,
+    "passes": 5,
+    "disabled_us": [
+      143.7302734375,
+      164.67558593750002,
+      149.71572265625,
+      143.4123046875,
+      139.962890625
+    ],
+    "warm_us": [
+      4.3045898437500005,
+      3.29580078125,
+      2.6072265624999997,
+      3.3765625000000004,
+      3.30029296875
+    ],
+    "warm_worker_requests": 0
+  },
+  "offsets": {
+    "file_mib": 16,
+    "read_bytes": 4096,
+    "write_bytes": 4096,
+    "trials": 5,
+    "statistic": "median",
+    "plain_ntfs": {
+      "first_us": 71.2,
+      "scatter_us": 4.375,
+      "hot_us": 3.20625,
+      "write_us": 2794.7,
+      "kept_tag": false
+    },
+    "indexed_zstd": {
+      "first_us": 478.4,
+      "scatter_us": 186.4890625,
+      "hot_us": 3.4292968750000004,
+      "write_us": 8541.800000000001,
+      "kept_tag": true
+    }
+  },
+  "sequential_mib_s": [
+    {
+      "threads": 1,
+      "write": 765.5209369976269,
+      "pack": 122.969466681423,
+      "open_and_read": 397.0331696398661,
+      "ratio": 0.9582791328430176
+    },
+    {
+      "threads": 4,
+      "write": 771.712864935779,
+      "pack": 145.13406305530788,
+      "open_and_read": 369.2123086153385,
+      "ratio": 0.9582791328430176
+    }
+  ]
+}

@@ -1,7 +1,9 @@
 #![windows_subsystem = "windows"]
 mod blocks;
 mod chart;
+mod chrome;
 mod codec;
+mod desktop;
 mod engine;
 mod gui;
 mod offsets;

@@ -2,12 +2,13 @@
 mod threads;
 use crate::{
     chart::{History, READ, WRITE, count, decimal, latency_pair},
+    chrome,
     engine::{Action, Stats, now, rate},
     policy::{self, Rule, Settings},
     shell,
 };
 use anyhow::{Result, ensure};
-use eframe::egui::*;
+use egui::*;
 use std::{
     fs,
     path::{Path, PathBuf},
@@ -25,7 +26,7 @@ fn note(ui: &mut Ui, s: impl Into<String>) {
 }
 fn card(ui: &mut Ui, body: impl FnOnce(&mut Ui)) {
     Frame::new()
-        .fill(SURFACE)
+        .fill(chrome::tint(SURFACE, 82))
         .stroke(Stroke::new(1f32, Color32::from_gray(53)))
         .corner_radius(10)
         .inner_margin(17)
@@ -140,8 +141,9 @@ fn folder_editor(ui: &mut Ui, draft: &mut Settings, path: &Path, global: &Rule) 
     }
 }
 
-struct Dashboard {
-    tray: Option<crate::tray::Tray>,
+pub(crate) struct Dashboard {
+    chrome: Option<chrome::Chrome>,
+    pub(crate) tray: Option<crate::tray::Tray>,
     home: PathBuf,
     settings: Settings,
     stats: Stats,
@@ -230,49 +232,48 @@ impl Dashboard {
             ui.add_space(4.);
             ui.vertical(|ui| {
                 ui.set_width(ui.available_width());
+                let compact = ui.available_width() < 550.;
                 ui.horizontal(|ui| {
+                    ui.set_height(27.);
                     ui.label(RichText::new("NTFS folders").strong().size(17.));
                     mono_note(ui, env!("CARGO_PKG_VERSION"));
-                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                        if self.online() {
-                            if self.settings.folders.is_empty() && ui.button("Disconnect").clicked()
-                            {
-                                self.command(Action::Stop)
-                            }
-                            let msg = if self.stats.task.is_empty() {
-                                format!("Connected   ·   {} active", count(self.stats.active))
-                            } else {
-                                self.stats.task.clone()
-                            };
-                            ui.label(RichText::new(format!("●  {msg}")).monospace().color(READ));
-                        } else {
-                            if self.starting.is_none() && primary(ui, "Connect filter") {
-                                let res = (|| {
-                                    let p = self.home.join("settings.json");
-                                    if !p.exists() {
-                                        policy::write(&p, &self.settings)?
-                                    }
-                                    let _ = fs::remove_file(self.home.join("error.txt"));
-                                    shell::start(&self.home)
-                                })();
-                                if res.is_ok() {
-                                    self.starting = Some(Instant::now())
-                                }
-                                self.report(res, "Connecting…");
-                            }
-                            ui.colored_label(
-                                WARN,
-                                if self.starting.is_none() {
-                                    "●  Offline"
+                    ui.allocate_ui_with_layout(
+                        vec2((ui.available_width() - 132.).max(1.), 27.),
+                        Layout::right_to_left(Align::Center),
+                        |ui| {
+                            let (msg, color) = if self.online() {
+                                let msg = if !self.stats.task.is_empty() {
+                                    self.stats.task.clone()
+                                } else if compact {
+                                    format!("{} active", count(self.stats.active))
                                 } else {
-                                    "Starting…"
-                                },
+                                    format!("Connected  ·  {} active", count(self.stats.active))
+                                };
+                                (msg, READ)
+                            } else {
+                                (
+                                    if self.starting.is_some() {
+                                        "Starting…"
+                                    } else {
+                                        "Offline"
+                                    }
+                                    .into(),
+                                    WARN,
+                                )
+                            };
+                            ui.add(
+                                Label::new(
+                                    RichText::new(format!("● {msg}")).monospace().color(color),
+                                )
+                                .truncate(),
                             );
-                        }
-                    });
+                        },
+                    );
                 });
-                ui.add_space(4.);
+                ui.add_space(13.);
                 ui.horizontal(|ui| {
+                    ui.spacing_mut().item_spacing.x = if compact { 3. } else { 8. };
+                    ui.spacing_mut().button_padding.x = if compact { 6. } else { 11. };
                     for (i, name) in ["Overview", "Folders", "Benchmark", "Settings"]
                         .iter()
                         .enumerate()
@@ -284,15 +285,39 @@ impl Dashboard {
                             MUTED
                         }))
                         .fill(if active {
-                            Color32::from_rgb(55, 53, 34)
+                            Color32::from_rgba_unmultiplied(253, 244, 2, 28)
                         } else {
-                            BG
+                            Color32::TRANSPARENT
                         })
-                        .min_size(vec2(94., 31.));
+                        .stroke(Stroke::NONE)
+                        .min_size(vec2(if compact { 64. } else { 92. }, 32.));
                         if ui.add(button).clicked() {
                             self.tab = i
                         }
                     }
+                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                        if self.online() && self.settings.folders.is_empty() {
+                            if ui.button("Disconnect").clicked() {
+                                self.command(Action::Stop)
+                            }
+                        } else if !self.online()
+                            && self.starting.is_none()
+                            && primary(ui, "Connect filter")
+                        {
+                            let res = (|| {
+                                let p = self.home.join("settings.json");
+                                if !p.exists() {
+                                    policy::write(&p, &self.settings)?
+                                }
+                                let _ = fs::remove_file(self.home.join("error.txt"));
+                                shell::start(&self.home)
+                            })();
+                            if res.is_ok() {
+                                self.starting = Some(Instant::now())
+                            }
+                            self.report(res, "Connecting…");
+                        }
+                    });
                 });
             });
         });
@@ -619,6 +644,54 @@ impl Dashboard {
         }
     }
     fn settings(&mut self, ui: &mut Ui) {
+        if let Some(chrome) = &mut self.chrome {
+            let mut saved = None;
+            card(ui, |ui| {
+                ui.horizontal(|ui| {
+                    title(ui, "Acrylic opacity");
+                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                        ui.label(
+                            RichText::new(format!("{}%", chrome.prefs.opacity))
+                                .monospace()
+                                .color(WRITE),
+                        );
+                        ui.checkbox(&mut chrome.prefs.reduce_transparency, "Reduce transparency");
+                    });
+                });
+                let mut opacity = chrome.prefs.opacity as usize;
+                ui.add_enabled_ui(!chrome.prefs.reduce_transparency, |ui| {
+                    if threads::slider(ui, &mut opacity, 60..=100).changed() {
+                        chrome.prefs.opacity = opacity as u8;
+                    }
+                });
+                note(
+                    ui,
+                    if chrome.tint == 100
+                        && !chrome.prefs.reduce_transparency
+                        && chrome.prefs.opacity < 100
+                    {
+                        "Windows transparency is unavailable. Using an opaque background."
+                    } else {
+                        "Changes preview immediately. The tray menu uses at least 90% opacity."
+                    },
+                );
+                ui.horizontal_wrapped(|ui| {
+                    if ui.button("Save appearance").clicked() {
+                        saved = Some(policy::write(
+                            &self.home.join("appearance.json"),
+                            &chrome.prefs,
+                        ));
+                    }
+                    if ui.button("Reset appearance").clicked() {
+                        chrome.prefs = Default::default();
+                    }
+                });
+            });
+            if let Some(result) = saved {
+                self.report(result, "Appearance saved");
+            }
+        }
+
         card(ui, |ui| {
             title(ui, "Driver memory cache");
             ui.horizontal_wrapped(|ui| {
@@ -721,11 +794,17 @@ impl Dashboard {
         });
     }
 }
-impl eframe::App for Dashboard {
-    fn update(&mut self, ctx: &Context, _: &mut eframe::Frame) {
-        ctx.request_repaint_after(Duration::from_millis(250));
+impl Dashboard {
+    pub(crate) fn tint(&self) -> u8 {
+        self.chrome.as_ref().map_or(100, |c| c.tint)
+    }
+    pub(crate) fn tick(&mut self) {
         self.poll();
         let online = self.online();
+        if let Some(c) = &mut self.chrome {
+            c.refresh()
+        }
+
         if let Some(tray) = &mut self.tray {
             for action in tray.update(online, &self.stats, self.history.live) {
                 use crate::tray::Action as TrayAction;
@@ -746,9 +825,28 @@ impl eframe::App for Dashboard {
                 }
             }
         }
+    }
+    pub(crate) fn draw(&mut self, ctx: &Context) {
+        let tint = self.tint();
         CentralPanel::default()
-            .frame(Frame::new().fill(BG).inner_margin(22))
+            .frame(
+                Frame::new()
+                    .fill(chrome::tint(BG, tint))
+                    .inner_margin(Margin {
+                        left: 22,
+                        right: 22,
+                        top: 10,
+                        bottom: 18,
+                    }),
+            )
             .show(ctx, |ui| {
+                if let Some(c) = &self.chrome {
+                    c.decorate(
+                        ui,
+                        ctx.content_rect(),
+                        self.tray.as_ref().is_some_and(crate::tray::Tray::active),
+                    );
+                }
                 self.header(ui);
                 ScrollArea::vertical()
                     .auto_shrink([false; 2])
@@ -785,72 +883,22 @@ pub fn show(flag: Option<&Path>) -> Result<()> {
     if crate::tray::activate_existing(&home, flag.is_some(), failed) {
         return Ok(());
     }
-    let icon = eframe::icon_data::from_png_bytes(include_bytes!(
-        "../../../ui-design-system/tray/ZstdDrive-tray.png"
-    ))?;
-    let brand = eframe::icon_data::from_png_bytes(include_bytes!("../../../assets/logo.png"))?;
-    let opts = eframe::NativeOptions {
-        viewport: ViewportBuilder::default()
-            .with_icon(icon.clone())
-            .with_inner_size([800., 735.])
-            .with_min_inner_size([600., 500.]),
-        ..Default::default()
-    };
-    let create: eframe::AppCreator = Box::new(move |cc| {
-        let ctx = &cc.egui_ctx;
-        let mut fonts = FontDefinitions::default();
-        for (family, name, data) in [
-            (
-                FontFamily::Proportional,
-                "Geist",
-                &include_bytes!("../../../ui-design-system/fonts/Geist/Geist.ttf")[..],
-            ),
-            (
-                FontFamily::Monospace,
-                "JetBrains",
-                &include_bytes!(
-                    "../../../ui-design-system/fonts/JetBrainsMono/JetBrainsMonoNerdFontMono-Regular.ttf"
-                )[..],
-            ),
-        ] {
-            fonts
-                .font_data
-                .insert(name.into(), FontData::from_static(data).into());
-            fonts
-                .families
-                .get_mut(&family)
-                .unwrap()
-                .insert(0, name.into());
-        }
-        ctx.set_fonts(fonts);
-        ctx.set_visuals(Visuals::dark());
-        ctx.style_mut(|s| {
-            s.visuals.widgets.noninteractive.fg_stroke.color = TEXT;
-            s.visuals.selection.bg_fill = Color32::from_rgb(87, 83, 33);
-            s.visuals.selection.stroke.color = WRITE;
-            s.spacing.item_spacing = vec2(10., 7.);
-            s.spacing.button_padding = vec2(11., 7.);
-            s.drag_value_text_style = TextStyle::Monospace;
-            s.text_styles
-                .insert(TextStyle::Body, FontId::proportional(14.));
-        });
-        let logo = ctx.load_texture(
-            "brand",
-            ColorImage::from_rgba_unmultiplied(
-                [brand.width as usize, brand.height as usize],
-                &brand.rgba,
-            ),
-            TextureOptions::LINEAR.with_mipmap_mode(Some(TextureFilter::Linear)),
-        );
-        Ok(Box::new(Dashboard {
-            tray: crate::tray::Tray::new(cc),
+    let flagged = flag.is_some();
+    let brand = crate::desktop::image(include_bytes!("../../../assets/logo.png"), 192)?;
+    crate::desktop::run(Box::new(move |root, popup| {
+        let logo = root
+            .ctx
+            .load_texture("brand", brand, TextureOptions::LINEAR);
+        Ok(Dashboard {
+            chrome: Some(chrome::Chrome::new(root, &home)),
+            tray: crate::tray::Tray::new(root, popup),
             home,
             edit: settings.clone(),
             settings,
             stats: Default::default(),
             history: Default::default(),
             range: 1,
-            tab: usize::from(flag.is_some()),
+            tab: usize::from(flagged),
             notice,
             failed,
             refresh: Instant::now(),
@@ -859,11 +907,47 @@ pub fn show(flag: Option<&Path>) -> Result<()> {
             logo,
             pending_restore: None,
             starting: None,
-        }))
-    });
-    eframe::run_native("ZstdDrive", opts, create).map_err(|e| anyhow::anyhow!("{e}"))
+        })
+    }))
 }
-
+pub(crate) fn style(ctx: &Context) {
+    let mut fonts = FontDefinitions::default();
+    for (family, name, data) in [
+        (
+            FontFamily::Proportional,
+            "Geist",
+            &include_bytes!("../../../ui-design-system/fonts/Geist/Geist.ttf")[..],
+        ),
+        (
+            FontFamily::Monospace,
+            "JetBrains",
+            &include_bytes!(
+                "../../../ui-design-system/fonts/JetBrainsMono/JetBrainsMonoNerdFontMono-Regular.ttf"
+            )[..],
+        ),
+    ] {
+        fonts
+            .font_data
+            .insert(name.into(), FontData::from_static(data).into());
+        fonts
+            .families
+            .get_mut(&family)
+            .unwrap()
+            .insert(0, name.into());
+    }
+    ctx.set_fonts(fonts);
+    ctx.set_visuals(Visuals::dark());
+    ctx.style_mut(|s| {
+        s.visuals.widgets.noninteractive.fg_stroke.color = TEXT;
+        s.visuals.selection.bg_fill = Color32::from_rgb(87, 83, 33);
+        s.visuals.selection.stroke.color = WRITE;
+        s.spacing.item_spacing = vec2(10., 7.);
+        s.spacing.button_padding = vec2(11., 7.);
+        s.drag_value_text_style = TextStyle::Monospace;
+        s.text_styles
+            .insert(TextStyle::Body, FontId::proportional(14.));
+    });
+}
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -935,6 +1019,7 @@ mod tests {
         };
         let path = home.path().join("settings.json");
         let mut app = Dashboard {
+            chrome: None,
             tray: None,
             home: home.path().to_owned(),
             edit: settings.clone(),

@@ -1,5 +1,5 @@
 use crate::engine::{Stats, rate};
-use eframe::egui::*;
+use egui::*;
 use std::collections::VecDeque;
 pub const WRITE: Color32 = Color32::from_rgb(253, 244, 2);
 pub const READ: Color32 = Color32::from_rgb(103, 224, 199);
