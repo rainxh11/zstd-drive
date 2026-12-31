@@ -11,6 +11,8 @@ On 31 December 2026 the Windows x64 release archive passed the [guest suite](gue
 
 ## Performance
 
+The Hyper-V virtual machine's base disk and checkpoint files were on a **Samsung 990 PRO 1 TB NVMe SSD**. The guest created the 2 GiB NTFS test VHDX inside its own system disk. The results measure application latency through both virtual disk layers.
+
 The [measurement file](../assets/benchmarks/0.3.1.json) records all five cache samples in each mode and the median paired results. Both tests used queue depth one and buffered Windows I/O. No OS cache purge was attempted.
 
 - [Cache trace](guest-cache.ps1) — Each of five passes issued 1,024 reads of 4 KiB through a single handle, cycling through 64 blocks. Timing excludes opening and warming. The median of the per-pass averages was 122.25 µs with caching disabled and 2.21 µs with the 512 MiB driver cache warm. All 5,120 warm reads hit the driver cache and required zero worker reads.

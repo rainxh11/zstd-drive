@@ -1,6 +1,7 @@
 {
   "version": "0.3.1",
   "environment": "Windows 11 x64 · Hyper-V · 2 GiB NTFS VHDX",
+  "host_storage": "Samsung SSD 990 PRO 1TB (NVMe)",
   "zip_sha256": "BF9C1B43F95FE548A8AAE91A5E733E8C7A494EB50E96FEFFA03D178BE11E5769",
   "cache": {
     "read_bytes": 4096,

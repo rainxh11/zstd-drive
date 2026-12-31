@@ -11,6 +11,7 @@
 <p align="center">
   <a href="https://github.com/rainxh11/zstd-drive/releases/download/v0.3.1/ZstdDrive-0.3.1-windows-x64.zip"><strong>Download 0.3.1 for Windows x64</strong></a> ·
   <a href="https://github.com/rainxh11/zstd-drive/releases/tag/v0.3.1">Release notes and checksums</a> ·
+  <a href="#install-with-scoop">Scoop</a> ·
   <a href="#try-it-in-a-vm">Setup</a> ·
   <a href="#benchmarks">Benchmarks</a> ·
   <a href="#restore-and-recover">Recovery</a>
@@ -27,7 +28,7 @@ Choose an NTFS folder and keep using its existing path. ZstdDrive compresses eli
 
 ## Benchmarks
 
-These results come from the **0.3.1 Windows x64 ZIP** running on a 2 GiB NTFS VHDX in a Windows 11 Hyper-V guest. Both tests use buffered I/O with one request at a time. Windows file caches remained enabled.
+The Hyper-V host stored the VM on a **Samsung 990 PRO 1 TB NVMe SSD**. ZstdDrive 0.3.1 ran inside the Windows 11 x64 guest on a 2 GiB NTFS VHDX. Both tests used buffered I/O with one request at a time and Windows file caching enabled. The timings include the guest and filesystem overhead.
 
 ### Driver cache
 
@@ -47,17 +48,37 @@ The paired trials used identical 16 MiB files on the same filtered volume. Nearb
 
 Upgrading from 0.3.0? First [restore the test folders and remove the previous service](#restore-and-recover). Install the new dashboard, worker and driver together. The app converts previous two-list configurations to a single effective rule.
 
-1. Use a dedicated, single-user Hyper-V guest with computer name **`ZDRIVE-LAB`** and an NTFS scratch disk. The supplied installer checks the guest identity. It requires Secure Boot off and [Windows test signing enabled](https://learn.microsoft.com/en-us/windows-hardware/drivers/install/the-testsigning-boot-configuration-option). These settings reduce boot protection. The installer leaves boot policy unchanged.
-2. Download the [Windows x64 ZIP](https://github.com/rainxh11/zstd-drive/releases/download/v0.3.1/ZstdDrive-0.3.1-windows-x64.zip) and compare its SHA-256 with [SHA256SUMS.txt](https://github.com/rainxh11/zstd-drive/releases/download/v0.3.1/SHA256SUMS.txt). Extract it into a fresh administrator-controlled folder in the guest.
-3. Place the matching x64 Windows SDK [SignTool](https://learn.microsoft.com/en-us/windows/win32/seccrypto/signtool) files `signtool.exe` and `mssign32.dll` beside the app. Install the [Visual C++ v14 x64 runtime](https://aka.ms/vc14/vc_redist.x64.exe) if needed.
-4. Open elevated **Windows PowerShell 5.1** in the extracted folder. The following command verifies the unsigned 0.3.1 driver, signs the guest copy, loads the demand-start `ZdFilter` service and removes the temporary signing key and certificate.
+Use a dedicated, single-user Hyper-V guest with computer name **`ZDRIVE-LAB`** and an NTFS scratch disk. The supplied installer checks the guest identity. It requires Secure Boot off and [Windows test signing enabled](https://learn.microsoft.com/en-us/windows-hardware/drivers/install/the-testsigning-boot-configuration-option). These settings reduce boot protection. The installer leaves boot policy unchanged.
+
+### Install with Scoop
+
+Run these commands in the guest with [Scoop](https://scoop.sh/) installed.
+
+~~~powershell
+scoop bucket add zstd-drive https://github.com/rainxh11/zstd-drive
+scoop install zstd-drive/zstd-drive
+scoop prefix zstd-drive
+~~~
+
+Scoop verifies the archive, adds the `ZstdDrive` command and creates a Start menu shortcut. **Driver setup is separate.** Copy `ZdFilter.sys` and `guest-driver.ps1` from the directory printed by `scoop prefix` into a fresh administrator-controlled folder in the guest. This keeps the signed driver outside Scoop's version directories. Continue with [guest driver setup](#guest-driver-setup).
+
+If the bucket is already registered, use `scoop update` to refresh it. Before running `scoop update zstd-drive` or `scoop uninstall zstd-drive`, follow the [removal steps](#restore-and-recover) and exit the dashboard from the tray.
+
+### Install from the ZIP
+
+Download the [Windows x64 ZIP](https://github.com/rainxh11/zstd-drive/releases/download/v0.3.1/ZstdDrive-0.3.1-windows-x64.zip) and compare its SHA-256 with [SHA256SUMS.txt](https://github.com/rainxh11/zstd-drive/releases/download/v0.3.1/SHA256SUMS.txt). Extract it into a fresh administrator-controlled folder in the guest.
+
+### Guest driver setup
+
+Place the matching x64 Windows SDK [SignTool](https://learn.microsoft.com/en-us/windows/win32/seccrypto/signtool) files `signtool.exe` and `mssign32.dll` beside `guest-driver.ps1`. Install the [Visual C++ v14 x64 runtime](https://aka.ms/vc14/vc_redist.x64.exe) if needed.
+
+Open elevated **Windows PowerShell 5.1** in the folder containing the driver. The following command verifies the unsigned 0.3.1 driver, signs the guest copy, loads the demand-start `ZdFilter` service and removes the temporary signing key and certificate.
 
 ~~~powershell
 .\guest-driver.ps1 -ExpectedHash 6BEA5AB0A01925157FDBEA76B08E891BDC08648C86068E309D57E20D0A55FF37
-.\ZstdDrive.exe
 ~~~
 
-5. Choose **Connect filter**, approve the worker prompt, then select **Folders → Add folder**. Use a folder containing copies of test files. Closing the dashboard leaves the worker running. After a reboot, load the installed service with `fltmc.exe load ZdFilter` and reconnect the worker.
+Launch **ZstdDrive** from Start or run `ZstdDrive.exe` from the extracted ZIP. Choose **Connect filter**, approve the worker prompt, then select **Folders → Add folder**. Use a folder containing copies of test files. Closing the dashboard leaves the worker running. After a reboot, load the installed service with `fltmc.exe load ZdFilter` and reconnect the worker.
 
 The [package guide](ntfs/START-HERE.md) covers the full setup and removal sequence.
 
@@ -116,7 +137,7 @@ Compressed data lives in the file's `:ZstdDrive.030` NTFS alternate stream. The 
 
 - **Normal removal** — Choose **Folders → Remove → Restore and remove** for each folder. Verify the restored contents, remove the Explorer integration and disconnect the worker. Only then unload and remove the service with `fltmc.exe unload ZdFilter` and `sc.exe delete ZdFilter` in elevated guest PowerShell.
 - **Worker unavailable** — Preserve the entire VHDX. Reconnect the worker or use [offline recovery](ntfs/README.md#recovery) on a copy with enough space for the restored contents. The recovery command works with the filter unloaded.
-- **Coming from 0.2.x** — The [legacy virtual-drive releases](https://github.com/rainxh11/zstd-drive/releases/tag/v0.2.1) and existing Scoop manifests use the earlier architecture. Use the matching legacy tools to export and verify your `.zdrive` data first. Version 0.3.1 cannot open those containers.
+- **Coming from 0.2.x** — Before updating through Scoop, use the [matching legacy tools](https://github.com/rainxh11/zstd-drive/releases/tag/v0.2.1) to export and verify your `.zdrive` data. Version 0.3.1 cannot open those containers.
 
 ## Build and test
 
