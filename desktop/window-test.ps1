@@ -71,6 +71,13 @@ try{
     $null=Find-Control 'Minimize'
     Start-Sleep -Milliseconds 550
     $h=$proc.MainWindowHandle
+    Hit-Button 'Settings' $true
+    Hit-Button 'Refresh status' $true
+    if(!(Test-Path 'HKLM:\SYSTEM\CurrentControlSet\Services\ZstdDrive') -and
+        (Test-Path "$Bin\driver\zstddrive.sys")){
+        $null=Find-Control 'Install driver'
+        'Missing ZstdDrive service offers installation'
+    }
     Hit-Button 'Minimize' $false
     Hit-Button 'Maximize or restore' $false
     Hit-Button 'Close' $false

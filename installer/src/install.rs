@@ -57,7 +57,6 @@ fn extract(bytes: &[u8], expected: &str, root: &Path) -> Result<()> {
         "recovery/zdrive.exe",
         "zd-driver.exe",
         "driver/winfsp-x64.dll",
-        "driver/winfsp.sxs",
         "driver/zstddrive.sys",
         "driver/driver.sha256",
         "driver/License.txt",

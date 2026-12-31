@@ -185,7 +185,11 @@ fn service(value: &[u16], path: &mut [u16]) -> Result<usize, Status> {
     Ok(n)
 }
 fn load(id: u32) -> Result<(), Status> {
-    const KEY: &str = r"\Registry\Machine\Software\WOW6432Node\WinFsp\Fsext";
+    const KEY: &str = if cfg!(feature = "zstddrive") {
+        r"\Registry\Machine\Software\WOW6432Node\ZstdDrive\Fsext"
+    } else {
+        r"\Registry\Machine\Software\WOW6432Node\WinFsp\Fsext"
+    };
     let mut path = [0u16; 192];
     for (ch, byte) in path.iter_mut().zip(KEY.bytes()) {
         *ch = byte.into();

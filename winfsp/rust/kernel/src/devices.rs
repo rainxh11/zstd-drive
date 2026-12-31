@@ -3,6 +3,22 @@ use crate::wdk;
 use core::{mem, ptr};
 use winfsp_driver::status::{INVALID_PARAMETER, Status};
 
+const DISK_NAME: &str = if cfg!(feature = "zstddrive") {
+    "\\Device\\ZstdDrive.Disk"
+} else {
+    "\\Device\\WinFsp.Disk"
+};
+const NET_NAME: &str = if cfg!(feature = "zstddrive") {
+    "\\Device\\ZstdDrive.Net"
+} else {
+    "\\Device\\WinFsp.Net"
+};
+const MUP_NAME: &str = if cfg!(feature = "zstddrive") {
+    "\\Device\\ZstdDrive.Mup"
+} else {
+    "\\Device\\WinFsp.Mup"
+};
+
 #[repr(u32)]
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum Kind {
@@ -100,12 +116,28 @@ impl core::fmt::Write for Name {
         Ok(())
     }
 }
+#[cfg(feature = "zstddrive")]
+const CONTROL_GUID: wdk::GUID = wdk::GUID {
+    Data1: 0x58dd91f8,
+    Data2: 0x7689,
+    Data3: 0x4a48,
+    Data4: [0xa7, 0x04, 0x9a, 0x13, 0xe1, 0xb8, 0xb3, 0xb1],
+};
+#[cfg(not(feature = "zstddrive"))]
 const CONTROL_GUID: wdk::GUID = wdk::GUID {
     Data1: 0x6f9d25fa,
     Data2: 0x6dee,
     Data3: 0x4a9d,
     Data4: [0x80, 0xf5, 0xe9, 0x8e, 0x14, 0xf3, 0x5e, 0x54],
 };
+#[cfg(feature = "zstddrive")]
+const VIRTUAL_GUID: wdk::GUID = wdk::GUID {
+    Data1: 0xdbd92d88,
+    Data2: 0x489d,
+    Data3: 0x4853,
+    Data4: [0xbc, 0xc3, 0xc6, 0x9d, 0x49, 0x78, 0x2c, 0x8c],
+};
+#[cfg(not(feature = "zstddrive"))]
 const VIRTUAL_GUID: wdk::GUID = wdk::GUID {
     Data1: 0xb48171c3,
     Data2: 0xdd50,
@@ -281,9 +313,9 @@ pub unsafe fn initialize_silo(
     if driver.is_null() || context.is_null() {
         return Err(INVALID_PARAMETER);
     }
-    let mut disk_name = Name::new("\\Device\\WinFsp.Disk", suffix)?;
-    let mut net_name = Name::new("\\Device\\WinFsp.Net", suffix)?;
-    let mut mup_name = Name::new("\\Device\\WinFsp.Mup", suffix)?;
+    let mut disk_name = Name::new(DISK_NAME, suffix)?;
+    let mut net_name = Name::new(NET_NAME, suffix)?;
+    let mut mup_name = Name::new(MUP_NAME, suffix)?;
     if let Some(guid) = container
         && (guid.Data1 != 0 || guid.Data2 != 0 || guid.Data3 != 0 || guid.Data4 != [0; 8])
     {
@@ -324,7 +356,7 @@ pub unsafe fn initialize_silo(
         if suffix.len() > 1 {
             // SAFETY: The caller guarantees valid objects, buffers, execution context and synchronization.
             unsafe {
-                link("\\Device\\WinFsp.Disk", &mut disk_name)?;
+                link(DISK_NAME, &mut disk_name)?;
             }
             result.disk_link = true;
         }
@@ -343,7 +375,7 @@ pub unsafe fn initialize_silo(
         if suffix.len() > 1 {
             // SAFETY: The caller guarantees valid objects, buffers, execution context and synchronization.
             unsafe {
-                link("\\Device\\WinFsp.Net", &mut net_name)?;
+                link(NET_NAME, &mut net_name)?;
             }
             result.net_link = true;
         }
@@ -416,7 +448,7 @@ pub unsafe fn unpublish_for_unload(devices: &mut Devices) {
             devices.mup_deleted = true;
         }
         if devices.net_link {
-            if let Ok(mut name) = Name::new("\\Device\\WinFsp.Net", &[]) {
+            if let Ok(mut name) = Name::new(NET_NAME, &[]) {
                 wdk::IoDeleteSymbolicLink(&mut name.unicode());
             }
             devices.net_link = false;
@@ -426,7 +458,7 @@ pub unsafe fn unpublish_for_unload(devices: &mut Devices) {
             devices.net_deleted = true;
         }
         if devices.disk_link {
-            if let Ok(mut name) = Name::new("\\Device\\WinFsp.Disk", &[]) {
+            if let Ok(mut name) = Name::new(DISK_NAME, &[]) {
                 wdk::IoDeleteSymbolicLink(&mut name.unicode());
             }
             devices.disk_link = false;

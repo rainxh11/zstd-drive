@@ -1185,7 +1185,7 @@ dependencies = [
 
 [[package]]
 name = "zd-cli"
-version = "0.2.0"
+version = "0.2.1"
 dependencies = [
  "anyhow",
  "blake3",
@@ -1199,7 +1199,7 @@ dependencies = [
 
 [[package]]
 name = "zd-codec"
-version = "0.2.0"
+version = "0.2.1"
 dependencies = [
  "blake3",
  "thiserror",
@@ -1208,7 +1208,7 @@ dependencies = [
 
 [[package]]
 name = "zd-core"
-version = "0.2.0"
+version = "0.2.1"
 dependencies = [
  "rayon",
  "serde",
@@ -1219,7 +1219,7 @@ dependencies = [
 
 [[package]]
 name = "zd-platform"
-version = "0.2.0"
+version = "0.2.1"
 dependencies = [
  "anyhow",
  "sha2",
@@ -1230,7 +1230,7 @@ dependencies = [
 
 [[package]]
 name = "zd-store"
-version = "0.2.0"
+version = "0.2.1"
 dependencies = [
  "anyhow",
  "blake3",
@@ -1245,7 +1245,7 @@ dependencies = [
 
 [[package]]
 name = "zd-tests"
-version = "0.2.0"
+version = "0.2.1"
 dependencies = [
  "anyhow",
  "blake3",
@@ -1259,7 +1259,7 @@ dependencies = [
 
 [[package]]
 name = "zd-windows"
-version = "0.2.0"
+version = "0.2.1"
 dependencies = [
  "anyhow",
  "ctrlc",

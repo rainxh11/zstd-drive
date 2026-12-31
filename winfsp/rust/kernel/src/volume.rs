@@ -1587,7 +1587,11 @@ unsafe fn mountmgr_allowed() -> bool {
         len: 0,
     };
     if path
-        .write_str("\\Registry\\Machine\\Software\\WOW6432Node\\WinFsp")
+        .write_str(if cfg!(feature = "zstddrive") {
+            "\\Registry\\Machine\\Software\\WOW6432Node\\ZstdDrive"
+        } else {
+            "\\Registry\\Machine\\Software\\WOW6432Node\\WinFsp"
+        })
         .is_err()
         || value.write_str("MountUseMountmgrFromFSD").is_err()
     {

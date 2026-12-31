@@ -16,10 +16,11 @@ use windows_sys::Win32::{
 };
 #[path = "kit.rs"]
 mod kit;
-const ID: &str = env!("ZDRIVE_INSTANCE");
+const SERVICE: &str = "ZstdDrive";
+const BUNDLED: &str = env!("ZDRIVE_BUNDLED");
 const IMAGE_HASH: &str = env!("ZDRIVE_IMAGE_HASH");
 const POLICY: &str = "Windows blocked the test-signed ZstdDrive driver. To use it in a dedicated test VM, disable Secure Boot in that VM and enable Windows test signing, then restart and reopen ZstdDrive. These settings weaken boot protection and may trigger BitLocker recovery. For normal use, leave Secure Boot on and test signing off. Offline recovery still works. ZstdDrive never changes boot settings.";
-const NO_KIT: &str = "This build has no bundled driver. Use the complete x64 test release.";
+const NO_KIT: &str = "This build has no bundled driver. Use the complete x64 release.";
 const ACCESS: u32 = SERVICE_QUERY_STATUS | SERVICE_START;
 const REMOVE: u32 = 0x10000;
 const WRITE_ACL: u32 = 0x40000;
@@ -56,9 +57,9 @@ impl Service {
         })?)
     }
     fn find(&self, rights: u32) -> Result<Option<Self>> {
-        ensure!(!ID.is_empty(), NO_KIT);
+        ensure!(BUNDLED == "true", NO_KIT);
         // SAFETY: the terminated service name is alive during the call.
-        match Self::new(unsafe { OpenServiceW(self.0, wide(service_name()).as_ptr(), rights) }) {
+        match Self::new(unsafe { OpenServiceW(self.0, wide(SERVICE).as_ptr(), rights) }) {
             Ok(service) => Ok(Some(service)),
             Err(e) if e.raw_os_error() == Some(ERROR_SERVICE_DOES_NOT_EXIST as i32) => Ok(None),
             Err(e) => Err(e.into()),
@@ -97,11 +98,8 @@ impl Service {
     }
 }
 
-fn service_name() -> String {
-    format!("WinFsp+{ID}")
-}
 fn image_path() -> Result<PathBuf> {
-    ensure!(!ID.is_empty(), NO_KIT);
+    ensure!(BUNDLED == "true", NO_KIT);
     let mut dir = [0u16; 512];
     // SAFETY: Windows supplies a trusted system directory, no user environment expansion.
     let n = unsafe { GetSystemDirectoryW(dir.as_mut_ptr(), dir.len() as u32) } as usize;
@@ -111,7 +109,7 @@ fn image_path() -> Result<PathBuf> {
     );
     Ok(PathBuf::from(String::from_utf16(&dir[..n])?)
         .join("drivers")
-        .join(format!("{ID}.sys")))
+        .join("ZstdDrive.sys"))
 }
 fn native_path(path: &Path) -> String {
     format!(r"\??\{}", path.display())
@@ -120,16 +118,14 @@ fn verify_image(path: &Path) -> Result<()> {
     let data = fs::read(path).context("Cannot read the installed ZstdDrive driver")?;
     ensure!(
         kit::digest(&data) == IMAGE_HASH,
-        "Driver checksum mismatch. Refusing to start the service."
+        "Driver checksum mismatch. Remove the stopped driver with its original package before upgrading."
     );
     Ok(())
 }
 fn verify_service() -> Result<()> {
     let path = image_path()?;
-    let key = windows_registry::LOCAL_MACHINE.open(format!(
-        r"SYSTEM\CurrentControlSet\Services\{}",
-        service_name()
-    ))?;
+    let key = windows_registry::LOCAL_MACHINE
+        .open(format!(r"SYSTEM\CurrentControlSet\Services\{}", SERVICE))?;
     ensure!(
         key.get_string("ImagePath")?
             .eq_ignore_ascii_case(&native_path(&path)),
@@ -138,31 +134,45 @@ fn verify_service() -> Result<()> {
     verify_image(&path)
 }
 fn runtime_files(dir: &Path) -> Result<PathBuf> {
-    ensure!(!ID.is_empty(), NO_KIT);
+    ensure!(BUNDLED == "true", NO_KIT);
     let dll = dir.join(r"driver\winfsp-x64.dll");
-    let id = fs::read_to_string(dll.with_file_name("winfsp.sxs"))
-        .context("Missing bundled driver ID. Reinstall the complete package.")?;
     ensure!(
-        id == ID,
-        "Wrong bundled driver ID. Extract the package into a new folder."
-    );
-    ensure!(
-        kit::digest(&fs::read(&dll).context("Missing bundled user-mode library")?) == kit::DLL,
+        kit::digest(&fs::read(&dll).context("Missing bundled user-mode library")?)
+            == env!("ZDRIVE_RUNTIME_HASH"),
         "Bundled user-mode library checksum mismatch"
     );
     Ok(dll)
 }
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum DriverStatus {
+    Missing,
+    Stopped,
+    Running,
+}
+
+pub fn driver_status() -> Result<DriverStatus> {
+    query_driver(false)
+}
+
 fn running(start: bool) -> Result<bool> {
+    Ok(query_driver(start)? == DriverStatus::Running)
+}
+
+fn query_driver(start: bool) -> Result<DriverStatus> {
     let Some(service) =
         Service::manager(false)?.find(if start { ACCESS } else { SERVICE_QUERY_STATUS })?
     else {
-        return Ok(false);
+        return Ok(DriverStatus::Missing);
     };
     verify_service()?;
     if start {
         service.start()?;
     }
-    Ok(service.status()? == SERVICE_RUNNING)
+    match service.status()? {
+        SERVICE_RUNNING => Ok(DriverStatus::Running),
+        SERVICE_STOPPED => Ok(DriverStatus::Stopped),
+        _ => bail!("Driver service is changing state. Refresh in a moment."),
+    }
 }
 pub fn verify_driver_kit(dir: &Path) -> Result<()> {
     let dll = runtime_files(dir)?;
@@ -182,7 +192,7 @@ pub fn runtime_path() -> Result<PathBuf> {
     let dll = runtime_files(exe.parent().context("Missing application directory")?)?;
     ensure!(
         running(true).map_err(describe_error)?,
-        "Restart ZstdDrive to install its bundled driver. Offline tools remain available."
+        "Install the Rust filesystem driver in ZstdDrive Settings. Offline tools remain available."
     );
     Ok(dll)
 }
@@ -194,7 +204,7 @@ fn describe_error(err: anyhow::Error) -> anyhow::Error {
     {
         Some(ERROR_INVALID_IMAGE_HASH | ERROR_DRIVER_BLOCKED) => err.context(POLICY),
         Some(ERROR_CANCELLED) => {
-            err.context("Driver installation was canceled. Reopen ZstdDrive to retry.")
+            err.context("Driver installation was canceled. Retry in Settings.")
         }
         Some(ERROR_ACCESS_DENIED) => {
             err.context("Administrator permission is required to install the filesystem driver.")
@@ -207,7 +217,7 @@ fn describe_error(err: anyhow::Error) -> anyhow::Error {
 pub fn manage_driver(remove: bool) -> Result<()> {
     use std::io::Write;
     let image = include_bytes!(concat!(env!("OUT_DIR"), "/driver.sys"));
-    ensure!(!ID.is_empty() && !image.is_empty(), NO_KIT);
+    ensure!(BUNDLED == "true" && !image.is_empty(), NO_KIT);
     ensure!(is_elevated(), "Administrator permission is required.");
     let manager = Service::manager(true)?;
     let path = image_path()?;
@@ -259,8 +269,8 @@ pub fn manage_driver(remove: bool) -> Result<()> {
         let service = Service::new(unsafe {
             CreateServiceW(
                 manager.0,
-                wide(service_name()).as_ptr(),
-                wide(format!("ZstdDrive Rust filesystem ({ID})")).as_ptr(),
+                wide(SERVICE).as_ptr(),
+                wide(SERVICE).as_ptr(),
                 ACCESS | WRITE_ACL | REMOVE,
                 SERVICE_FILE_SYSTEM_DRIVER,
                 SERVICE_DEMAND_START,
@@ -365,9 +375,6 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         assert!(runtime_files(dir.path()).is_err());
         fs::create_dir(dir.path().join("driver")).unwrap();
-        fs::write(dir.path().join(r"driver\winfsp.sxs"), "other").unwrap();
-        assert!(runtime_files(dir.path()).is_err());
-        fs::write(dir.path().join(r"driver\winfsp.sxs"), ID).unwrap();
         fs::write(dir.path().join(r"driver\winfsp-x64.dll"), b"bad").unwrap();
         assert!(runtime_files(dir.path()).is_err());
     }

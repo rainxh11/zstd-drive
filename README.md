@@ -9,7 +9,7 @@
 </p>
 
 <p align="center">
-  <a href="https://github.com/rainxh11/zstd-drive/releases/tag/v0.2.0"><strong>Download for Windows x64</strong></a> ·
+  <a href="https://github.com/rainxh11/zstd-drive/releases/tag/v0.2.1"><strong>Download for Windows x64</strong></a> ·
   <a href="#install-with-scoop">Scoop</a> ·
   <a href="#command-line">CLI</a> ·
   <a href="#benchmarks">Benchmarks</a>
@@ -24,17 +24,19 @@ Choose a capacity, assign a drive letter and copy files in Explorer. You can giv
 
 ## Install
 
-Use **Windows 11 x64** and a fixed local **NTFS** drive. Version 0.2.0 is a **test-VM prerelease**. The package includes the Rust filesystem driver and the WinFsp user-mode DLL. There is no separate WinFsp installation. Keep live disks and important files on native NTFS.
+Use **Windows 11 x64** and a fixed local **NTFS** drive. Version 0.2.1 is a **power-user release**. The app and setup are unsigned. The kernel driver is self-signed for test mode and standard Windows policy can block it. The package includes the Rust filesystem driver and the WinFsp user-mode DLL. There is no separate WinFsp installation. Keep live disks and important files on native NTFS.
 
 On minimal Windows images, install the [Microsoft Visual C++ v14 x64 Redistributable](https://aka.ms/vc14/vc_redist.x64.exe) before running setup if `VCRUNTIME140.dll` is missing.
 
-Setup and normal desktop startup check the exact driver build. Approve the Windows administrator prompt to install the missing driver. The app stores it in the Windows drivers folder and starts it on demand. It leaves existing WinFsp services alone. If installation fails, you can still inspect, check and export closed volumes.
+Setup and normal desktop startup check the exact driver build. Approve the Windows administrator prompt to install the missing driver. The Windows service is **ZstdDrive** and the image is **%SystemRoot%\System32\drivers\ZstdDrive.sys**. The private runtime uses ZstdDrive.Disk and ZstdDrive.Net. It leaves existing WinFsp services alone and never selects them for mounting. If installation fails, you can still inspect, check and export closed volumes.
+
+Open **Settings → Rust filesystem driver** to see the status of this exact build. Choose **Install driver** to retry a skipped installation or **Start driver** if already installed but stopped. Use **Refresh status** after changes outside the app. When the status reads **Installed · Running**, you can mount a volume.
 
 A self-signed test certificate does not enable normal kernel loading. If Windows blocks this driver, only use a dedicated test VM with Secure Boot off and [Windows test signing enabled](https://learn.microsoft.com/en-us/windows-hardware/drivers/install/the-testsigning-boot-configuration-option). Changing boot protection can trigger BitLocker recovery. ZstdDrive never changes boot policy or installs a trusted root. Restart the guest after boot changes, then reopen ZstdDrive.
 
 ### Windows setup
 
-1. Open the [0.2.0 prerelease](https://github.com/rainxh11/zstd-drive/releases/tag/v0.2.0) and download the `-setup.exe` asset. Compare `Get-FileHash .\ZstdDrive-0.2.0-setup.exe` with `SHA256SUMS.txt`.
+1. Open the [0.2.1 release](https://github.com/rainxh11/zstd-drive/releases/tag/v0.2.1) and download the `-setup.exe` asset. Compare `Get-FileHash .\ZstdDrive-0.2.1-setup.exe` with `SHA256SUMS.txt`.
 2. Choose a new or empty folder. By default, use `%LOCALAPPDATA%\Programs\ZstdDrive`. Choose whether to create a desktop shortcut and launch immediately.
 3. Click **Install**. Setup checks the embedded ZIP and each file before moving the complete package into place.
 
@@ -49,22 +51,22 @@ Prefer a portable copy? Extract the complete `-portable.zip` to a stable NTFS fo
 
 ### Install with Scoop
 
-With [Scoop](https://scoop.sh/) installed, add this repository as a bucket and install the test build in a disposable VM. The regular `zstd-drive` manifest stays on the previous release.
+With [Scoop](https://scoop.sh/) installed, add this repository as a bucket and install the Windows x64 package. The same driver policy requirements apply.
 
 ~~~powershell
 scoop bucket add zstd-drive https://github.com/rainxh11/zstd-drive
-scoop install zstd-drive/zstd-drive-test
+scoop install zstd-drive/zstd-drive
 zdrive --version
 ~~~
 
-Open **ZstdDrive** from Start or run `ZstdDrive.exe`. Before updating, disable **Start ZstdDrive with Windows**, unmount every drive and exit from the tray. Refresh the bucket and update the package.
+Open **ZstdDrive** from Start or run `ZstdDrive.exe`. Before updating, disable **Start ZstdDrive with Windows**, unmount every drive and exit from the tray. For upgrades from 0.2.0 or when changing the driver build, restart Windows and run the old package’s **zd-driver.exe remove** as administrator before updating. Leave unrelated WinFsp services installed. Refresh the bucket and update the package.
 
 ~~~powershell
 scoop update
-scoop update zstd-drive-test
+scoop update zstd-drive
 ~~~
 
-For a manual upgrade or removal, disable auto-start, unmount everything, exit, then restart Windows. Before deleting the old package, run its `zd-driver.exe remove` in an elevated terminal. It only removes its own stopped driver. Uninstall with `scoop uninstall zstd-drive-test` or remove the app folder. Keep containers and backups separately.
+For a manual upgrade or removal, disable auto-start, unmount everything, exit, then restart Windows. Before deleting the old package, run its `zd-driver.exe remove` in an elevated terminal. It only removes its own stopped driver. Uninstall with `scoop uninstall zstd-drive` or remove the app folder. Keep containers and backups separately.
 
 ## Your first drive
 
@@ -250,6 +252,6 @@ Allow space for the full logical size of sparse files. Export recovers names and
 
 ## Build and test
 
-ZstdDrive 0.2.0 is licensed under [GPLv3](LICENSE). WinFsp - Windows File System Proxy, Copyright (C) Bill Zissimopoulos. See [WinFsp source](https://github.com/winfsp/winfsp) and the [WinFsp license](winfsp/rust/License.txt). The release includes source archives for ZstdDrive and the matching upstream library. Third-party components retain their own licenses.
+ZstdDrive 0.2.1 is licensed under [GPLv3](LICENSE). WinFsp - Windows File System Proxy, Copyright (C) Bill Zissimopoulos. See [WinFsp source](https://github.com/winfsp/winfsp) and the [WinFsp license](winfsp/rust/License.txt). The release includes source archives for ZstdDrive and the matching upstream library. Third-party components retain their own licenses.
 
 Follow the [Windows build guide](BUILD.md) for toolchains, packaging and tests. See [WinFsp](https://github.com/winfsp/winfsp) for the filesystem runtime and license. Find bundled dependency notices in `desktop-notices` and `gpu`.

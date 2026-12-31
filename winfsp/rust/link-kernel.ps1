@@ -1,6 +1,6 @@
 # Offline link and PE verification only. No elevation, signing or loading.
 [CmdletBinding()]
-param([string]$Wdk = "$PSScriptRoot\..\..\target\winfsp-lab\wdk")
+param([switch]$ZstdDrive, [string]$Wdk = "$PSScriptRoot\..\..\target\winfsp-lab\wdk")
 $ErrorActionPreference = 'Stop'
 $PSNativeCommandUseErrorActionPreference = $true
 . "$PSScriptRoot\..\..\scripts\dev.ps1"
@@ -11,7 +11,8 @@ Push-Location "$PSScriptRoot\kernel"
 try {
     # Whole-program optimization removes the user-mode C++ exception
     # machinery in unused code from the prebuilt MSVC Rust core library.
-    cargo rustc --locked --profile image --features image --lib --crate-type staticlib -- -C no-redzone=yes -C force-unwind-tables=yes
+    $features = if ($ZstdDrive) { "image,zstddrive" } else { "image" }
+    cargo rustc --locked --profile image --features $features --lib --crate-type staticlib -- -C no-redzone=yes -C force-unwind-tables=yes
     $output = Join-Path $PWD 'target\image\winfsp-rust-check'
     $image = "$output.sys"
     $abi = @(

@@ -5783,7 +5783,7 @@ dependencies = [
 
 [[package]]
 name = "zd-control"
-version = "0.2.0"
+version = "0.2.1"
 dependencies = [
  "anyhow",
  "serde",
@@ -5797,7 +5797,7 @@ dependencies = [
 
 [[package]]
 name = "zd-gui"
-version = "0.2.0"
+version = "0.2.1"
 dependencies = [
  "anyhow",
  "embed-resource",
@@ -5819,7 +5819,7 @@ dependencies = [
 
 [[package]]
 name = "zd-platform"
-version = "0.2.0"
+version = "0.2.1"
 dependencies = [
  "anyhow",
  "sha2",

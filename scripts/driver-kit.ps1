@@ -1,15 +1,16 @@
-# Build inputs for the x64 test release. Never installs a certificate or driver.
+# Build inputs for the x64 release. Never installs a certificate or driver.
 [CmdletBinding()]
 param(
     [Parameter(Mandatory)][string]$Out,
     [Parameter(Mandatory)][ValidatePattern('^[0-9a-fA-F]{64}$')][string]$ExpectedImageHash,
     [string]$Image="$PSScriptRoot\..\winfsp\rust\kernel\target\image\winfsp-rust-check.sys",
-    [string]$Runtime="${env:ProgramFiles(x86)}\WinFsp\bin\winfsp-x64.dll"
+    [Parameter(Mandatory)][ValidatePattern('^[0-9a-fA-F]{64}$')][string]$ExpectedRuntimeHash,
+    [string]$Runtime="$PSScriptRoot\..\target\zstd-runtime\winfsp-x64.dll"
 )
 $ErrorActionPreference='Stop'
 if((Get-FileHash -LiteralPath $Image).Hash -ne $ExpectedImageHash){throw 'Unexpected driver build'}
-if((Get-FileHash -LiteralPath $Runtime).Hash -ne '91D033A687CFA43504C2A8D399E241929F754856668842DED8815FAD2E3B00D7' -or
-    (Get-AuthenticodeSignature -LiteralPath $Runtime).Status -ne 'Valid'){throw 'Expected the signed WinFsp 2.2.26323 x64 user library'}
+if((Get-FileHash -LiteralPath $Runtime).Hash -ne $ExpectedRuntimeHash -or
+    (Get-Item -LiteralPath $Runtime).VersionInfo.ProductName -notlike 'ZstdDrive*'){throw 'Expected the reviewed ZstdDrive runtime'}
 $sign=(Get-ChildItem -Path "${env:ProgramFiles(x86)}\Windows Kits\10\bin\*\x64\signtool.exe" |Sort-Object FullName|Select-Object -Last 1).FullName
 if(!$sign){throw 'Install Windows SDK signing tools'}
 $dir=(New-Item -ItemType Directory -Path $Out).FullName
@@ -24,7 +25,6 @@ try {
     $signature=Get-AuthenticodeSignature -LiteralPath $sys
     if($signature.SignerCertificate.Thumbprint -ne $cert.Thumbprint -or $signature.Status -notin 'Valid','UnknownError','NotTrusted'){throw "Unexpected signature $($signature.Status)"}
     $sha=(Get-FileHash -LiteralPath $sys).Hash
-    [IO.File]::WriteAllText("$dir\winfsp.sxs","0ZDrive"+$sha.Substring(0,16))
     [IO.File]::WriteAllText("$dir\driver.sha256",$sha)
     "Driver SHA256 $sha"
 } finally {

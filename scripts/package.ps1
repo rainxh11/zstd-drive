@@ -17,12 +17,11 @@ foreach ($file in $files){[IO.File]::Copy("$Bin\$file","$dst\$file")}
 $kit=$env:ZDRIVE_DRIVER_KIT
 if(!$kit){throw 'Build with ZDRIVE_DRIVER_KIT pointing at the signed driver kit.'}
 $null=New-Item -ItemType Directory "$dst\driver"
-foreach($file in 'winfsp-x64.dll','winfsp.sxs','driver.sha256','zstddrive.sys'){
+foreach($file in 'winfsp-x64.dll','driver.sha256','zstddrive.sys'){
     [IO.File]::Copy("$kit\$file","$dst\driver\$file")
 }
 $driverHash=(Get-FileHash "$dst\driver\zstddrive.sys").Hash
-if($driverHash -cne [IO.File]::ReadAllText("$dst\driver\driver.sha256") -or
-    [IO.File]::ReadAllText("$dst\driver\winfsp.sxs") -cne "0ZDrive"+$driverHash.Substring(0,16)){throw 'Inconsistent driver kit'}
+if($driverHash -cne [IO.File]::ReadAllText("$dst\driver\driver.sha256")){throw 'Inconsistent driver kit'}
 & "$dst\zd-driver.exe" verify
 if($LASTEXITCODE){throw 'The maintenance helper does not match this driver kit'}
 [IO.File]::Copy("$PSScriptRoot\..\winfsp\rust\License.txt","$dst\driver\License.txt")

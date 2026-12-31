@@ -317,7 +317,7 @@ impl Render for Setup {
                             } else if self.done {
                                 "Driver unavailable. Reopen ZstdDrive to retry."
                             } else {
-                                "Includes a test-signed Rust driver. Windows will ask for administrator permission. Use only in a test VM."
+                                "Includes a test-signed Rust driver. Windows will ask for administrator permission. Standard Windows policy may block loading."
                             }),
                     )
                     .when(!self.message.is_empty(), |d| {

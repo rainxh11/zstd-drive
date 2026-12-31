@@ -135,6 +135,8 @@ mod desktop {
         Max,
         Close,
         Startup,
+        InstallDriver,
+        RefreshDriver,
         GlobalGpu,
         VolumeGpu(uuid::Uuid, Option<bool>),
         Disk(char),
@@ -200,6 +202,9 @@ mod desktop {
         hidden: bool,
         waiting: bool,
         picking: bool,
+        pub(crate) driver: Option<zd_platform::DriverStatus>,
+        pub(crate) driver_error: Option<String>,
+        pub(crate) installing: bool,
         pub slider: ScrollHandle,
         pub dragging: bool,
     }
@@ -373,6 +378,9 @@ mod desktop {
                 hidden: false,
                 waiting: false,
                 picking: false,
+                driver: None,
+                driver_error: None,
+                installing: false,
                 slider: ScrollHandle::new(),
                 dragging: false,
             }
@@ -749,6 +757,9 @@ mod desktop {
         fn goto(&mut self, page: Page, w: &mut Window, cx: &mut Context<Self>) {
             self.quota_drag = false;
             self.page = page;
+            if page == Page::Settings && !self.installing {
+                self.refresh_driver();
+            }
             if page == Page::Benchmark && self.bench.drives.is_empty() {
                 self.bench.launch(None);
             }
@@ -759,6 +770,36 @@ mod desktop {
             self.validation = None;
             w.focus(&self.focus, cx);
         }
+        fn refresh_driver(&mut self) {
+            let result = zd_platform::driver_status();
+            self.driver_error = result.as_ref().err().map(|e| format!("{e:#}"));
+            self.driver = result.ok();
+        }
+
+        fn install_driver(&mut self, cx: &mut Context<Self>) {
+            if self.installing {
+                return;
+            }
+            self.installing = true;
+            self.driver_error = None;
+            let task = cx.background_spawn(async {
+                let exe = std::env::current_exe()?;
+                zd_platform::ensure_driver(exe.parent().unwrap())
+            });
+            cx.spawn(async move |weak, cx| {
+                let result = task.await;
+                let _ = weak.update(cx, |s, cx| {
+                    s.installing = false;
+                    s.refresh_driver();
+                    if let Err(e) = result {
+                        s.driver_error = Some(format!("{e:#}"));
+                    }
+                    cx.notify();
+                });
+            })
+            .detach();
+        }
+
         fn thread_volume(&self) -> Option<uuid::Uuid> {
             if self.page == Page::Volumes
                 && let Some(v) = &self.state.selected
@@ -1163,6 +1204,8 @@ mod desktop {
                         self.bench.launch(Some(l));
                     }
                 }
+                InstallDriver => self.install_driver(cx),
+                RefreshDriver => self.refresh_driver(),
                 Startup => {
                     let mut next = self.settings.value.clone();
                     next.start_with_windows = !next.start_with_windows;

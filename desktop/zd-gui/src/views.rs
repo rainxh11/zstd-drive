@@ -922,6 +922,37 @@ impl Desktop {
             self.dispatch(Do::Opacity(change), w, cx)
         }
     }
+    fn driver_panel(&self, cx: &mut Context<Self>) -> Div {
+        use zd_platform::DriverStatus::*;
+        let (status, action) = match self.driver {
+            _ if self.installing => ("Working…", None),
+            Some(Running) => ("Installed · Running", None),
+            Some(Stopped) => ("Installed · Stopped", Some("Start driver")),
+            Some(Missing) => ("Not installed", Some("Install driver")),
+            None => ("Status unavailable", None),
+        };
+        let mut panel = self
+            .t
+            .panel()
+            .child(self.kv("Rust filesystem driver", status));
+        if let Some(error) = &self.driver_error {
+            panel = panel.child(self.t.help(error.clone()));
+        }
+        if !self.installing {
+            let mut actions = self.actions();
+            if let Some(label) = action {
+                panel = panel.child(self.t.help("The bundled driver is test-signed. Windows may require administrator approval or block loading under its current policy."));
+                actions = actions.child(self.button(label, Do::InstallDriver, true, cx));
+            }
+            panel = panel.child(actions.child(self.button(
+                "Refresh status",
+                Do::RefreshDriver,
+                false,
+                cx,
+            )));
+        }
+        panel
+    }
     fn settings(&self, cx: &mut Context<Self>) -> Div {
         let t = self.t;
         let p = self.state.prefs;
@@ -1003,7 +1034,7 @@ impl Desktop {
                     .child(self.button("Remove", Do::RemoveAuto(i), false, cx)),
             );
         }
-        col().gap(px(14.)).child(t.title("Settings")).child(self.thread_control(None,cx)).child(self.gpu_default(cx)).child(startup)
+        col().gap(px(14.)).child(t.title("Settings")).child(self.driver_panel(cx)).child(self.thread_control(None,cx)).child(self.gpu_default(cx)).child(startup)
             .when(!config.shrink.is_empty(),|d|d.child(self.saved_schedules(cx))).child("Appearance")
             .child(t.panel().child(self.kv("Acrylic opacity",format!("{}%",p.opacity))).child(slider)
                 .child(self.toggle("Reduce transparency",p.reduce_transparency,Do::Transparency,cx))
@@ -1249,7 +1280,7 @@ impl Desktop {
             Page::Settings=>self.settings(cx),Page::Details=>self.details(cx),
             Page::About=>col().items_center().gap(px(16.)).child(logo(false,180.)).child(t.title("Experimental build"))
                 .child(t.data(format!("50LAB ZDrive · {} · Sparse format 2",env!("CARGO_PKG_VERSION"))))
-                .child(t.help("GPLv3 · Bundled Rust filesystem driver for test VMs. WinFsp - Windows File System Proxy, Copyright (C) Bill Zissimopoulos · https://github.com/winfsp/winfsp"))
+                .child(t.help("GPLv3 · Bundled test-signed Rust filesystem driver. WinFsp - Windows File System Proxy, Copyright (C) Bill Zissimopoulos · https://github.com/winfsp/winfsp"))
                 .child(t.help("Geist and JetBrainsMono Nerd Font Mono · SIL Open Font License. See the bundled notices for font, icon and GPUI licenses."))
                 .child(self.warning()).child(self.button("Back to settings",A::Settings,false,cx)),
         };
