@@ -1,4 +1,4 @@
-# ZstdDrive 0.3.0
+# ZstdDrive 0.3.1
 
 This x64 lab build works directly on selected local NTFS directories. It has its own Cargo workspace and executable. The 0.2.x virtual drive code, WinFsp, GPU codecs and DirectStorage are outside this build.
 
@@ -30,9 +30,13 @@ The original experimental `ZSTD030` tag has no block index. Use the explicit rec
 
 The [cache](filter/src/cache.rs) uses [least-recently-used eviction](wire/src/cache.rs) across files, with a key containing the filter instance, NTFS file reference, random compressed-file identity and block number. A hit needs no worker request. Consecutive misses can share one transfer. Writes invalidate intersecting pages before dispatch. Short tail pages are discarded on potential extension. Appends invalidate the file, and length changes discard affected cached ranges. A generation check prevents an in-flight miss from inserting old data after a mutation or reset. During mutations the driver conservatively skips new fills. Other files retain valid cached blocks. Root changes, volume teardown and worker disconnect clear cached data. A timed-out mutation disables caching until reconfiguration. The worker remains required for misses and writes. Raw reparse or alternate-stream edits outside the filter are unsupported.
 
-**Settings → Global extension rules** controls the initial scan and new files after close. Enter extensions separated by spaces, commas or semicolons, with optional leading dots or `*.`. Matching uses the final suffix and ignores ASCII case. An empty **Only compress** list permits every extension including extensionless files. A nonempty list requires a match. **Exclude** wins when an extension appears in both lists.
+**Settings → Global extension rule** controls the initial scan and new files after close. Select **Compress only** to compress files matching the list, or **Exclude** to skip matches. Only one mode and one list are saved. An empty **Compress only** rule selects no files. An empty **Exclude** rule allows all otherwise eligible files. The default is **Exclude** with common precompressed formats. Separate extensions with spaces, commas or semicolons. A leading dot or `*.` is optional. Matching uses the final suffix and ignores ASCII case.
 
-**Folders → Extension rules** lets each selected root and its subfolders inherit or replace each list independently. Uncheck **Use global list** and clear the text to explicitly remove a restriction for one folder. Save the folder rules to apply. Restoring and removing the root removes its overrides. Flagged roots cannot overlap. A rule change triggers a rescan and never prevents reads, writes or explicit recovery of files already compressed.
+**Folders → Extension rules** applies one rule to a selected root and its subfolders. Leave **Use global rule** checked to inherit changes. Uncheck it to choose a folder-specific mode and list. Save the folder rules to apply. Removing the root removes its override. Flagged roots cannot overlap. A change triggers a rescan and leaves existing compressed files readable.
+
+When the worker or dashboard reads a 0.3.0 configuration with two lists, it resolves inherited folder lists first. If an include list was present, it subtracts any excluded extensions from that list. Otherwise it keeps the exclusion list. This preserves which files were eligible at migration time. Use the updated dashboard and worker together.
+
+**System tray** — Closing the dashboard hides it. Click the notification icon or launch ZstdDrive again to reopen it. Right-click to view worker status, open a page, add a folder, scan or exit the dashboard. The worker remains available after exiting. The [tray smoke test](tray-test.ps1) runs in an isolated desktop profile.
 
 ## Build on Windows
 
@@ -63,7 +67,7 @@ The harness copies the two images, SDK signing tools, VC runtime and scripts ove
 
 1. In a fresh administrator-controlled guest directory, put the unsigned driver, the app, [guest-driver.ps1](guest-driver.ps1), x64 SDK signtool.exe and mssign32.dll. Install the x64 VC runtime or place vcruntime140.dll alongside the app.
 2. In elevated guest Windows PowerShell, run `.\guest-driver.ps1 -ExpectedHash <unsigned SHA256 from the build>`. This signs only the guest copy, creates the demand-start service and loads it. The script removes the temporary certificate and key. Use a fresh copy for a new installation.
-3. Run ZstdDrive. Choose **Connect filter** to start the elevated worker. Use **Folders** to add an NTFS test directory. **Settings** controls worker count, extension exclusions and the current user's Explorer directory verb. On Windows 11 the **Zstd Compressable** command may appear under **Show more options**.
+3. Run ZstdDrive. Choose **Connect filter** to start the elevated worker. Use **Folders** to add an NTFS test directory. **Settings** controls worker count, the global extension rule and the current user's Explorer directory verb. On Windows 11 the **Zstd Compressable** command may appear under **Show more options**.
 4. **Overview** shows logical throughput over one, five or sixty minutes. Current and peak use samples observed while the dashboard is open. Active averages divide logical bytes by time spent processing files. The cumulative payload reduction excludes filesystem metadata and includes repeated operations. **Benchmark** measures flushed writes, verified compression and a full sequential read, with three 16 MiB passes per thread count. It compares one thread with the configured count and verifies all read bytes. The offset panel measures five paired plain and indexed files, including a flushed cross-block write. Counters measure logical bytes processed by the worker. A cache hit in the driver sends no worker request.
 5. Before leaving the guest, use **Restore and remove** for every folder, disconnect the worker, and remove the Explorer verb. After confirming no tagged files remain, run `fltmc.exe unload ZdFilter` and `sc.exe delete ZdFilter` in elevated guest PowerShell.
 

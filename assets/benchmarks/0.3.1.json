@@ -1,0 +1,64 @@
+{
+  "version": "0.3.1",
+  "environment": "Windows 11 x64 · Hyper-V · 2 GiB NTFS VHDX",
+  "zip_sha256": "BF9C1B43F95FE548A8AAE91A5E733E8C7A494EB50E96FEFFA03D178BE11E5769",
+  "cache": {
+    "read_bytes": 4096,
+    "blocks": 64,
+    "block_bytes": 65536,
+    "reads_per_pass": 1024,
+    "passes": 5,
+    "disabled_us": [
+      122.4064453125,
+      122.2515625,
+      122.22080078125,
+      121.86669921875,
+      122.45078125
+    ],
+    "warm_us": [
+      2.3060546875,
+      2.21220703125,
+      2.1884765625,
+      2.2002929687500004,
+      2.2107421875
+    ],
+    "warm_worker_requests": 0
+  },
+  "offsets": {
+    "file_mib": 16,
+    "read_bytes": 4096,
+    "write_bytes": 4096,
+    "trials": 5,
+    "statistic": "median",
+    "plain_ntfs": {
+      "first_us": 42.9,
+      "scatter_us": 3.4234375000000004,
+      "hot_us": 2.56640625,
+      "write_us": 2467.3,
+      "kept_tag": false
+    },
+    "indexed_zstd": {
+      "first_us": 324.40000000000003,
+      "scatter_us": 152.2484375,
+      "hot_us": 2.49140625,
+      "write_us": 7158.900000000001,
+      "kept_tag": true
+    }
+  },
+  "sequential_mib_s": [
+    {
+      "threads": 1,
+      "write": 874.0017261534092,
+      "pack": 149.8302703968161,
+      "open_and_read": 483.06699233433073,
+      "ratio": 0.9582791328430176
+    },
+    {
+      "threads": 4,
+      "write": 892.8820558609335,
+      "pack": 207.67057217136454,
+      "open_and_read": 552.7018484422443,
+      "ratio": 0.9582791328430176
+    }
+  ]
+}

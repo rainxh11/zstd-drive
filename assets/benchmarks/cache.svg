@@ -1,0 +1,21 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 896 226" width="896" height="226" role="img">
+  <title>Repeated 4 KiB reads</title>
+  <desc>Driver cache off 122.25 microseconds, warm 2.21 microseconds.</desc>
+  <rect width="896" height="226" rx="16" fill="#18181c"/>
+  <g font-family="Segoe UI, Arial, sans-serif" fill="#f6f6f5">
+    <text x="30" y="40" font-size="25" font-weight="700">Repeated 4 KiB reads</text>
+    <text x="30" y="68" font-size="16" fill="#bec3cc">64 blocks  ·  1,024 reads per pass  ·  median of 5 passes</text>
+    <text x="865" y="40" font-size="16" text-anchor="end" fill="#a5ddd8">Lower is faster ↓</text>
+    <path d="M30 87H865" stroke="#37383e"/>
+    <text x="30" y="123" font-size="17">Cache off</text>
+    <rect x="175" y="108" width="534" height="18" rx="5" fill="#2a3f50"/>
+    <rect x="175" y="108" width="534.00" height="18" rx="5" fill="#fbbf24"/>
+    <text x="865" y="123" font-family="Consolas, 'Liberation Mono', monospace" font-weight="700" font-size="17" text-anchor="end">122.25 µs</text>
+    <text x="30" y="159" font-size="17">Cache warm</text>
+    <rect x="175" y="144" width="534" height="18" rx="5" fill="#2a3f50"/>
+    <rect x="175" y="144" width="9.66" height="18" rx="5" fill="#2dd4bf"/>
+    <text x="865" y="159" font-family="Consolas, 'Liberation Mono', monospace" font-weight="700" font-size="17" text-anchor="end">2.21 µs</text>
+    <text x="30" y="203" font-size="16" fill="#bec3cc">Warm reads used the driver cache for all 5,120 requests.</text>
+    <text x="865" y="203" font-size="15" text-anchor="end" fill="#929ba7">Hyper-V  /  0.3.1</text>
+  </g>
+</svg>

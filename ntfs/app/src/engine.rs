@@ -387,8 +387,7 @@ pub fn run(state: &Path) -> Result<()> {
             let roots_changed = settings.folders != updated.folders;
             let rescan = last.is_none()
                 || roots_changed
-                || settings.include != updated.include
-                || settings.exclude != updated.exclude
+                || settings.rule != updated.rule
                 || settings.rules != updated.rules;
             if change_limit
                 && let Err(e) = port::cache(&control, zd_wire::CACHE_CONFIG, updated.cache_limit())

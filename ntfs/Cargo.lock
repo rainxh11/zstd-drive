@@ -3290,13 +3290,14 @@ dependencies = [
 
 [[package]]
 name = "zd-folders"
-version = "0.3.0"
+version = "0.3.1"
 dependencies = [
  "anyhow",
  "blake3",
  "eframe",
  "embed-resource",
  "getrandom 0.4.4",
+ "raw-window-handle",
  "rayon",
  "rfd",
  "serde",
@@ -3310,7 +3311,7 @@ dependencies = [
 
 [[package]]
 name = "zd-wire"
-version = "0.3.0"
+version = "0.3.1"
 
 [[package]]
 name = "zerocopy"

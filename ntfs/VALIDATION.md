@@ -1,3 +1,36 @@
+# ZstdDrive 0.3.1 validation
+
+On 31 December 2026 the Windows x64 release archive passed the [guest suite](guest-test.ps1) in an isolated Windows 11 Hyper-V guest. The test verified the copied ZIP, extracted it in a new folder, checked both binary hashes, signed only the guest driver and attached it to a fresh NTFS scratch VHDX. The guest stayed on the same boot. The harness detached the disk and removed the service, temporary certificate and private key. All four worker error logs were empty.
+
+| Tested artifact | SHA-256 |
+| --- | --- |
+| Windows x64 ZIP | `BF9C1B43F95FE548A8AAE91A5E733E8C7A494EB50E96FEFFA03D178BE11E5769` |
+| ZstdDrive.exe | `058E2AD9DB12F3CBE5E86BF249BD6524EF613E23A8FCED1CA8EF13F72650E0C7` |
+| ZdFilter.sys before signing | `6BEA5AB0A01925157FDBEA76B08E891BDC08648C86068E309D57E20D0A55FF37` |
+| Guest-signed ZdFilter.sys | `D47BBF49EA64BC50BD39695445E4245FD064D5E534D7612C9BD0D91ACCE51FA9` |
+
+## Performance
+
+The [measurement file](../assets/benchmarks/0.3.1.json) records all five cache samples in each mode and the median paired results. Both tests used queue depth one and buffered Windows I/O. No OS cache purge was attempted.
+
+- [Cache trace](guest-cache.ps1) — Each of five passes issued 1,024 reads of 4 KiB through a single handle, cycling through 64 blocks. Timing excludes opening and warming. The median of the per-pass averages was 122.25 µs with caching disabled and 2.21 µs with the 512 MiB driver cache warm. All 5,120 warm reads hit the driver cache and required zero worker reads.
+- [Offset trace](app/src/offsets.rs) — Five alternating pairs of plain and compressed 16 MiB files on the same filtered volume. Timers excluded fixture creation, initial packing and verification. The first read included opening the file near EOF. Nearby and scattered values are per-read averages over 256 and 64 requests respectively, followed by a median across trials. The write included opening, updating 4 KiB across a block boundary and flushing. The file retained its compression tag.
+- [Sequential benchmark](app/src/engine.rs) — Three 16 MiB passes per thread count. Median compression including verification was 149.83 MiB/s on one thread and 207.67 MiB/s on four threads. The indexed payload occupied 95.83% of this fixture's logical length. The overview screenshot shows a separate, deliberately repetitive workload.
+
+| Operation | Plain NTFS | Indexed Zstd |
+| --- | ---: | ---: |
+| Open + first read | 42.90 µs | 324.40 µs |
+| Nearby read | 2.57 µs | 2.49 µs |
+| Scattered read | 3.42 µs | 152.25 µs |
+| Open + write + flush | 2,467.30 µs | 7,158.90 µs |
+
+## Correctness and desktop checks
+
+- The guest checked exclusive global and folder rules, switching between modes, restoring global inheritance, recursive scans, live writes, access to previously compressed files, and full restoration.
+- Three readers raced 32 writes. All 240,846 reads entirely within stable generations matched. Other checks covered 60 overwrite rounds, 6,000 reads while resizing or disabling the cache, LRU eviction at 1 MiB, offline access protection, append, growth, truncation, zero-filled gaps, worker restart, VHDX reattachment and independent recovery.
+- The [Windows tray smoke test](tray-test.ps1) used an isolated profile. It exercised close to tray, restore, relaunch, Explorer folder handoff, taskbar recreation, the native popup, navigation, hidden status refresh, scan and exit. It used posted tray callbacks and a synthetic worker heartbeat. The guest ran the worker, with the dashboard screenshots rendered separately using recorded guest telemetry.
+- These results cover a test-signed build in a disposable guest. They do not establish production readiness or memory-mapped file support.
+
 # ZstdDrive 0.3.0 shared cache and policy validation
 
 The [cache workload](guest-cache.ps1) and [full file suite](guest-test.ps1) passed on 31 December 2026 in the original isolated Tiny11 Hyper-V guest. The test used a new 2 GiB NTFS VHDX. The host harness stored the log under `ntfs/target/NTFS-752fafcf-b7b4-4503-add3-7d0ca9034387/run.txt`.

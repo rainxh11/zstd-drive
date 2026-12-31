@@ -137,7 +137,7 @@ function Snapshot{
     if($r.errors){throw "Worker reported $($r.last_error)"}
     $r
 }
-$policy=@{folders=@($dir);threads=4;exclude='mp4 jpeg zip';include='';rules=@{}}
+$policy=@{folders=@($dir);threads=4;exclude='mp4 jpeg zip';rules=@{}}
 if((Status).cache.limit_mib -ne 512){throw 'Expected enabled 512 MiB default'}
 $initial=Snapshot
 [CacheTest]::Pages($a,$data,[int[]]@(0,15,31,0,31,15))
@@ -146,9 +146,10 @@ if($hit.reads -ne $initial.reads -or $hit.cache.hits -lt $initial.cache.hits+6){
 Step 'Default 512 MiB. Six reopened reads hit shared driver pages without worker reads.'
 Set-TestLimit 0
 $beforeOff=Snapshot
-$off=[CacheTest]::Time($a,$data)
+$offTimes=@(1..5 | ForEach-Object {[CacheTest]::Time($a,$data)})
+$off=($offTimes|Sort-Object)[2]
 $afterOff=Snapshot
-if($afterOff.cache.blocks -ne 0 -or $afterOff.cache.hits -ne $beforeOff.cache.hits -or $afterOff.reads -lt $beforeOff.reads+1024){throw 'Disabled cache served a hit'}
+if($afterOff.cache.blocks -ne 0 -or $afterOff.cache.hits -ne $beforeOff.cache.hits -or $afterOff.reads -lt $beforeOff.reads+5120){throw 'Disabled cache served a hit'}
 Set-TestLimit 1
 [CacheTest]::Pages($a,$data,[int[]](0..15))
 [CacheTest]::Pages($a,$data,[int[]]@(0,16))
@@ -162,10 +163,12 @@ Set-TestLimit 512
 if((Status).cache.blocks -ne 0){throw 'Resize left old pages in cache'}
 [CacheTest]::Pages($a,$data,[int[]](0..63))
 $warm=Snapshot
-$on=[CacheTest]::Time($a,$data)
+$onTimes=@(1..5 | ForEach-Object {[CacheTest]::Time($a,$data)})
+$on=($onTimes|Sort-Object)[2]
 $hot=Snapshot
-if($hot.reads -ne $warm.reads -or $hot.cache.hits -lt $warm.cache.hits+1024){throw 'Warm trace unexpectedly fetched data'}
-Step "1024 repeated 4 KiB reads across 64 blocks. Disabled $off us/op. Enabled $on us/op. Worker requests on warm trace 0."
+if($hot.reads -ne $warm.reads -or $hot.cache.hits -lt $warm.cache.hits+5120){throw 'Warm trace unexpectedly fetched data'}
+Step "Repeated 4 KiB reads across 64 blocks. Median of five 1024-read passes. Disabled $off us/op. Enabled $on us/op. Worker requests on warm trace 0."
+Step "Cache samples $(@{disabled=$offTimes;enabled=$onTimes}|ConvertTo-Json -Compress)"
 $cacheFile="$dir\cache-test.dat"
 $reference=[byte[]]$data.Clone()
 [IO.File]::WriteAllBytes($cacheFile,$reference)
@@ -212,9 +215,9 @@ Step 'Deleted and recreated path returned only replacement data'
 $second='R:\second'
 $null=New-Item -ItemType Directory "$second\nested" -Force
 $policy.folders=@($dir,$second)
-$policy.include='txt, *.log; mp4'
-$policy.exclude='mp4 zip'
-$policy.rules[$second]=@{include='json mp4 zip';exclude='zip'}
+$policy.Remove('exclude')
+$policy.include='txt, *.log'
+$policy.rules[$second]=@{include='json mp4'}
 Set-TestPolicy $policy
 Wait-For {$s.active -eq 2 -and !$s.task}
 [long]$initialCount=(Snapshot).packed
@@ -225,18 +228,27 @@ Wait-For {$s.active -eq 2 -and !$s.task -and $s.packed -ge ($initialCount+4)}
 if(!(Tagged "$second\yes.Mp4")){throw "Folder MP4 override was not applied"}
 if(!(Tagged "$dir\g.TXT") -or !(Tagged "$dir\g.log") -or (Tagged "$dir\g.mp4") -or (Tagged "$dir\g.json") -or (Tagged "$dir\noextension")){throw 'Global include/exclude mismatch'}
 if(!(Tagged "$second\nested\yes.JSON") -or (Tagged "$second\no.zip") -or (Tagged "$second\no.txt")){throw 'Folder override mismatch'}
-$policy.rules[$second]=@{exclude=''}
+$policy.rules[$second]=@{exclude='json zip'}
 Set-TestPolicy $policy
 Wait-For {(Tagged "$second\no.txt") -and !$s.task -and $s.packed -ge ($initialCount+5)}
 [IO.File]::WriteAllBytes("$second\live.mp4",$data)
 [IO.File]::WriteAllBytes("$second\skip.json",$data)
 Wait-For {(Tagged "$second\live.mp4") -and $s.packed -ge ($initialCount+6)}
 $null=Snapshot
-if((Tagged "$second\skip.json") -or (Digest "$second\nested\yes.JSON") -ne $sha){throw 'Inherited include or tagged read failed'}
+if((Tagged "$second\skip.json") -or (Digest "$second\nested\yes.JSON") -ne $sha){throw 'Folder exclusion or tagged read failed'}
+$policy.rules.Remove($second)
+Set-TestPolicy $policy
+[IO.File]::WriteAllBytes("$second\inherited.log",$data)
+Wait-For {(Tagged "$second\inherited.log") -and !$s.task}
+[IO.File]::WriteAllBytes("$second\inherited.mp4",$data)
+Action '"Scan"'
+Wait-For {!(Test-Path .\action.json) -and !$s.task}
+$null=Snapshot
+if(Tagged "$second\inherited.mp4"){throw 'Folder did not return to the global compress-only rule'}
 Action '{"Restore":"R:\\second"}'
 Wait-For {$s.active -eq 1 -and !$s.task}
 if((Tagged "$second\live.mp4") -or (Digest "$second\live.mp4") -ne $sha){throw 'Restore ignored excluded files'}
-$policy.folders=@($dir);$policy.rules=@{};$policy.include='';$policy.exclude='mp4 jpeg zip'
+$policy.folders=@($dir);$policy.rules=@{};$policy.Remove('include');$policy.exclude='mp4 jpeg zip'
 Set-TestPolicy $policy
 Wait-For {(Tagged "$dir\g.json") -and !$s.task}
-Step 'Global only-list, exclusions, per-folder overrides, inheritance, recursive scan, close notifications and explicit restore passed.'
+Step 'Exclusive global and folder rules, inheritance, recursive scan, close notifications and explicit restore passed.'

@@ -9,6 +9,7 @@ mod policy;
 mod port;
 mod shell;
 mod storage;
+mod tray;
 use anyhow::Result;
 use std::path::PathBuf;
 

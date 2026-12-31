@@ -1,7 +1,9 @@
+#[path = "threads.rs"]
+mod threads;
 use crate::{
-    chart::{History, READ, WRITE},
+    chart::{History, READ, WRITE, count, decimal, latency_pair},
     engine::{Action, Stats, now, rate},
-    policy::{self, Settings},
+    policy::{self, Rule, Settings},
     shell,
 };
 use anyhow::{Result, ensure};
@@ -47,34 +49,99 @@ fn title(ui: &mut Ui, s: &str) {
 fn label(ui: &mut Ui, text: &str) {
     ui.label(RichText::new(text).color(MUTED).size(12.));
 }
-fn override_list(ui: &mut Ui, label: &str, local: &mut Option<String>, global: &str, empty: &str) {
-    let mut inherit = local.is_none();
+fn mono_note(ui: &mut Ui, text: impl Into<String>) {
+    ui.label(RichText::new(text).monospace().color(MUTED).size(13.));
+}
+fn rule_editor(ui: &mut Ui, rule: &mut Rule, global: bool) {
+    let only = matches!(rule, Rule::Include(_));
+    let mut choice = only;
     ui.horizontal_wrapped(|ui| {
-        ui.strong(label);
-        if ui.checkbox(&mut inherit, "Use global list").changed() {
-            *local = (!inherit).then(|| global.to_owned());
+        ui.spacing_mut().item_spacing.x = 4.;
+        for (mode, label) in [(true, "Compress only"), (false, "Exclude")] {
+            let active = mode == only;
+            let toggle =
+                Button::new(
+                    RichText::new(label)
+                        .strong()
+                        .color(if active { BG } else { TEXT }),
+                )
+                .selected(active)
+                .fill(if active {
+                    WRITE
+                } else {
+                    Color32::from_gray(55)
+                })
+                .stroke(Stroke::NONE)
+                .min_size(vec2(104., 30.));
+            if ui.add(toggle).clicked() {
+                choice = mode
+            }
         }
     });
-    if let Some(value) = local {
-        ui.add(
-            TextEdit::multiline(value)
-                .desired_width(f32::INFINITY)
-                .desired_rows(2)
-                .hint_text(empty),
-        );
+    if only != choice {
+        // The other draft belongs to this editor and is never saved as a second rule.
+        let key = ui.id().with("inactive-extensions");
+        let next = ui.data_mut(|d| {
+            let next = d.remove_temp::<String>(key);
+            d.insert_temp(key, rule.list().to_owned());
+            next
+        });
+        *rule = if choice {
+            Rule::Include(next.unwrap_or_default())
+        } else {
+            Rule::Exclude(next.unwrap_or_else(policy::defaults))
+        };
+    }
+    let (list, empty) = match rule {
+        Rule::Include(list) => (
+            list,
+            "No extensions selected. Enter at least one to enable compression.",
+        ),
+        Rule::Exclude(list) => (list, "No exclusions. All extensions are eligible."),
+    };
+    ui.add(
+        TextEdit::multiline(list)
+            .id_salt(("extensions", choice))
+            .font(TextStyle::Monospace)
+            .desired_width(f32::INFINITY)
+            .desired_rows(if global && !choice { 6 } else { 2 })
+            .hint_text(RichText::new(empty).monospace()),
+    );
+    if !choice && ui.small_button("Restore defaults").clicked() {
+        *rule = Rule::default();
+    }
+}
+fn folder_editor(ui: &mut Ui, draft: &mut Settings, path: &Path, global: &Rule) {
+    let mut inherit = !draft.rules.contains_key(path);
+    if ui.checkbox(&mut inherit, "Use global rule").changed() {
+        if inherit {
+            draft.rules.remove(path);
+        } else {
+            draft.rules.insert(path.to_owned(), global.clone());
+        }
+    }
+    if let Some(rule) = draft.rules.get_mut(path) {
+        rule_editor(ui, rule, false)
     } else {
-        note(
+        let label = if matches!(global, Rule::Include(_)) {
+            "Compress only"
+        } else {
+            "Exclude"
+        };
+        ui.strong(label);
+        mono_note(
             ui,
-            if global.trim().is_empty() {
-                empty
+            if global.list().is_empty() {
+                "(empty)"
             } else {
-                global
+                global.list()
             },
         );
     }
 }
 
 struct Dashboard {
+    tray: Option<crate::tray::Tray>,
     home: PathBuf,
     settings: Settings,
     stats: Stats,
@@ -148,70 +215,86 @@ impl Dashboard {
     }
     fn header(&mut self, ui: &mut Ui) {
         ui.horizontal(|ui| {
-            ui.image((self.logo.id(), vec2(40., 40.)));
+            // Keep the complete wordmark legible on the dark dashboard. Only
+            // transparent padding at the edge of the source texture is omitted.
+            let (rect, logo) = ui.allocate_exact_size(vec2(106., 88.), Sense::hover());
+            ui.painter()
+                .rect_filled(rect, 9., Color32::from_rgb(139, 137, 131));
+            ui.painter().image(
+                self.logo.id(),
+                rect,
+                Rect::from_min_max(pos2(0.045, 0.139), pos2(0.955, 0.895)),
+                Color32::WHITE,
+            );
+            logo.widget_info(|| WidgetInfo::labeled(WidgetType::Image, true, "ZstdDrive"));
+            ui.add_space(4.);
             ui.vertical(|ui| {
-                ui.label(RichText::new("ZstdDrive").size(21.).strong());
-                label(ui, "NTFS folders    /    0.3.0");
-            });
-            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                if self.online() {
-                    if self.settings.folders.is_empty() && ui.button("Disconnect").clicked() {
-                        self.command(Action::Stop)
-                    }
-                    let msg = if self.stats.task.is_empty() {
-                        format!("Connected   ·   {} active", self.stats.active)
-                    } else {
-                        self.stats.task.clone()
-                    };
-                    ui.colored_label(READ, format!("●  {msg}"));
-                } else {
-                    if self.starting.is_none() && primary(ui, "Connect filter") {
-                        let res = (|| {
-                            let p = self.home.join("settings.json");
-                            if !p.exists() {
-                                policy::write(&p, &self.settings)?
+                ui.set_width(ui.available_width());
+                ui.horizontal(|ui| {
+                    ui.label(RichText::new("NTFS folders").strong().size(17.));
+                    mono_note(ui, env!("CARGO_PKG_VERSION"));
+                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                        if self.online() {
+                            if self.settings.folders.is_empty() && ui.button("Disconnect").clicked()
+                            {
+                                self.command(Action::Stop)
                             }
-                            let _ = fs::remove_file(self.home.join("error.txt"));
-                            shell::start(&self.home)
-                        })();
-                        if res.is_ok() {
-                            self.starting = Some(Instant::now())
-                        }
-                        self.report(res, "Connecting…");
-                    }
-                    ui.colored_label(
-                        WARN,
-                        if self.starting.is_none() {
-                            "●  Offline"
+                            let msg = if self.stats.task.is_empty() {
+                                format!("Connected   ·   {} active", count(self.stats.active))
+                            } else {
+                                self.stats.task.clone()
+                            };
+                            ui.label(RichText::new(format!("●  {msg}")).monospace().color(READ));
                         } else {
-                            "Starting…"
-                        },
-                    );
-                }
+                            if self.starting.is_none() && primary(ui, "Connect filter") {
+                                let res = (|| {
+                                    let p = self.home.join("settings.json");
+                                    if !p.exists() {
+                                        policy::write(&p, &self.settings)?
+                                    }
+                                    let _ = fs::remove_file(self.home.join("error.txt"));
+                                    shell::start(&self.home)
+                                })();
+                                if res.is_ok() {
+                                    self.starting = Some(Instant::now())
+                                }
+                                self.report(res, "Connecting…");
+                            }
+                            ui.colored_label(
+                                WARN,
+                                if self.starting.is_none() {
+                                    "●  Offline"
+                                } else {
+                                    "Starting…"
+                                },
+                            );
+                        }
+                    });
+                });
+                ui.add_space(4.);
+                ui.horizontal(|ui| {
+                    for (i, name) in ["Overview", "Folders", "Benchmark", "Settings"]
+                        .iter()
+                        .enumerate()
+                    {
+                        let active = self.tab == i;
+                        let button = Button::new(RichText::new(*name).size(14.).color(if active {
+                            WRITE
+                        } else {
+                            MUTED
+                        }))
+                        .fill(if active {
+                            Color32::from_rgb(55, 53, 34)
+                        } else {
+                            BG
+                        })
+                        .min_size(vec2(94., 31.));
+                        if ui.add(button).clicked() {
+                            self.tab = i
+                        }
+                    }
+                });
             });
-        });
-        ui.add_space(10.);
-        ui.horizontal(|ui| {
-            for (i, name) in ["Overview", "Folders", "Benchmark", "Settings"]
-                .iter()
-                .enumerate()
-            {
-                let active = self.tab == i;
-                let button = Button::new(RichText::new(*name).size(14.).color(if active {
-                    WRITE
-                } else {
-                    MUTED
-                }))
-                .fill(if active {
-                    Color32::from_rgb(55, 53, 34)
-                } else {
-                    BG
-                })
-                .min_size(vec2(94., 31.));
-                if ui.add(button).clicked() {
-                    self.tab = i
-                }
-            }
         });
         ui.add_space(8.);
         ui.separator();
@@ -224,12 +307,14 @@ impl Dashboard {
             });
         }
         if self.online() && self.stats.errors > 0 {
-            ui.colored_label(
-                WARN,
-                format!(
+            ui.label(
+                RichText::new(format!(
                     "{} errors   ·   {}",
-                    self.stats.errors, self.stats.last_error
-                ),
+                    count(self.stats.errors),
+                    self.stats.last_error
+                ))
+                .monospace()
+                .color(WARN),
             );
         }
         ui.add_space(8.);
@@ -242,23 +327,23 @@ impl Dashboard {
                 for (ui, (name, value, desc)) in cols.iter_mut().zip([
                     (
                         "DATA COMPRESSED",
-                        format!("{:.1} MiB", s.input as f64 / 1048576.),
-                        format!("{} files processed", s.packed),
+                        format!("{} MiB", decimal(s.input as f64 / 1048576., 1)),
+                        format!("{} files processed", count(s.packed)),
                     ),
                     (
                         "PAYLOAD REDUCTION",
                         format!("{:.1}%", 100. * saved as f64 / s.input.max(1) as f64),
-                        format!("{:.1} MiB avoided", saved as f64 / 1048576.),
+                        format!("{} MiB avoided", decimal(saved as f64 / 1048576., 1)),
                     ),
                     (
                         "READ + RESTORE",
-                        format!("{:.1} MiB", s.output as f64 / 1048576.),
-                        format!("{} reads · {} restores", s.reads, s.recalled),
+                        format!("{} MiB", decimal(s.output as f64 / 1048576., 1)),
+                        format!("{} reads · {} restores", count(s.reads), count(s.recalled)),
                     ),
                 ]) {
                     label(ui, name);
                     ui.label(RichText::new(value).monospace().size(23.));
-                    note(ui, desc);
+                    mono_note(ui, desc);
                 }
             })
         });
@@ -300,7 +385,7 @@ impl Dashboard {
                             avg,
                             self.history.peak[i],
                         ] {
-                            ui.monospace(format!("{v:.1}"));
+                            ui.monospace(decimal(v, 1));
                         }
                         ui.end_row();
                     }
@@ -316,12 +401,16 @@ impl Dashboard {
             {
                 self.command(Action::Scan)
             }
-            note(
+            let folders = self.settings.folders.len();
+            let threads = self.settings.workers();
+            mono_note(
                 ui,
                 format!(
-                    "{} folders    ·    {} compression threads",
-                    self.settings.folders.len(),
-                    self.settings.workers()
+                    "{} folder{}    ·    {} compression thread{}",
+                    count(folders),
+                    if folders == 1 { "" } else { "s" },
+                    count(threads),
+                    if threads == 1 { "" } else { "s" }
                 ),
             );
         });
@@ -330,12 +419,12 @@ impl Dashboard {
             "Worker totals include benchmarks. Cache hits are counted separately.",
         );
         if self.online() && s.cache.limit_mib > 0 {
-            note(
+            mono_note(
                 ui,
                 format!(
-                    "Driver cache   ·   {} hits   ·   {:.1} MiB served without the worker",
-                    s.cache.hits,
-                    s.cache.hit_bytes as f64 / 1048576.
+                    "Driver cache   ·   {} hits   ·   {} MiB served without the worker",
+                    count(s.cache.hits),
+                    decimal(s.cache.hit_bytes as f64 / 1048576., 1)
                 ),
             );
         }
@@ -420,31 +509,14 @@ impl Dashboard {
                             "Extension rules · Global"
                         },
                         |ui| {
-                            let rules = self.edit.rules.entry(p.clone()).or_default();
-                            override_list(
-                                ui,
-                                "Only compress",
-                                &mut rules.include,
-                                &self.settings.include,
-                                "All extensions",
-                            );
-                            override_list(
-                                ui,
-                                "Exclude",
-                                &mut rules.exclude,
-                                &self.settings.exclude,
-                                "No exclusions",
-                            );
-                            note(
-                                ui,
-                                "Subfolders inherit these rules. Exclusions take priority.",
-                            );
+                            folder_editor(ui, &mut self.edit, &p, &self.settings.rule);
+                            note(ui, "This rule also applies to subfolders.");
                             if primary(ui, "Save folder rules") {
                                 let mut s = self.settings.clone();
-                                if *rules == policy::FolderRules::default() {
-                                    s.rules.remove(&p);
+                                if let Some(rule) = self.edit.rules.get(&p) {
+                                    s.rules.insert(p.clone(), rule.clone());
                                 } else {
-                                    s.rules.insert(p.clone(), rules.clone());
+                                    s.rules.remove(&p);
                                 }
                                 let r = policy::write(&self.home.join("settings.json"), &s);
                                 if r.is_ok() {
@@ -498,10 +570,11 @@ impl Dashboard {
                     .fold(1f64, f64::max);
                 for row in &self.stats.benchmark {
                     ui.add_space(9.);
-                    ui.label(format!(
-                        "{} threads   ·   {:.1}% stored",
-                        row.threads,
-                        row.ratio * 100.
+                    ui.monospace(format!(
+                        "{} thread{}   ·   {}% stored",
+                        count(row.threads),
+                        if row.threads == 1 { "" } else { "s" },
+                        decimal(row.ratio * 100., 1)
                     ));
                     ui.add(
                         ProgressBar::new((row.pack / peak) as f32)
@@ -509,8 +582,10 @@ impl Dashboard {
                             .fill(WRITE),
                     );
                     ui.monospace(format!(
-                        "Write {:>7.1}     Compress {:>7.1}     Open + read {:>7.1}",
-                        row.write, row.pack, row.recall
+                        "Write {:>7}     Compress {:>7}     Open + read {:>7}",
+                        decimal(row.write, 1),
+                        decimal(row.pack, 1),
+                        decimal(row.recall, 1)
                     ));
                 }
             });
@@ -519,29 +594,18 @@ impl Dashboard {
                     title(ui, "4 KiB random access   ·   microseconds");
                     note(
                         ui,
-                        "Median of five paired trials on identical buffered files. Lower is faster.",
+                        "Median of five paired trials. Each pair has its own scale. Shorter is faster.",
                     );
                     ui.add_space(5.);
-                    Grid::new("offsets")
-                        .min_col_width(ui.available_width() / 3.6)
-                        .spacing([12., 8.])
-                        .show(ui, |ui| {
-                            for h in ["Operation", "Plain NTFS", "Indexed Zstd"] {
-                                label(ui, h)
-                            }
-                            ui.end_row();
-                            for (op, a, b) in [
-                                ("Open + first read", plain.first_us, blocks.first_us),
-                                ("Nearby read", plain.hot_us, blocks.hot_us),
-                                ("Scattered read", plain.scatter_us, blocks.scatter_us),
-                                ("Open + write + flush", plain.write_us, blocks.write_us),
-                            ] {
-                                ui.label(op);
-                                ui.monospace(format!("{a:.2}"));
-                                ui.monospace(format!("{b:.2}"));
-                                ui.end_row();
-                            }
-                        });
+                    for (op, a, b) in [
+                        ("Open + first read", plain.first_us, blocks.first_us),
+                        ("Nearby read", plain.hot_us, blocks.hot_us),
+                        ("Scattered read", plain.scatter_us, blocks.scatter_us),
+                        ("Open + write + flush", plain.write_us, blocks.write_us),
+                    ] {
+                        latency_pair(ui, op, a, b);
+                        ui.add_space(6.);
+                    }
                     note(
                         ui,
                         "Nearby and scattered timings are per read on an open handle. The write crosses a block boundary.",
@@ -563,6 +627,8 @@ impl Dashboard {
                     self.edit.cache_enabled,
                     DragValue::new(&mut self.edit.cache_mib)
                         .range(1..=zd_wire::MAX_CACHE_MIB)
+                        .custom_formatter(|value, _| decimal(value, 0))
+                        .custom_parser(|text| text.replace(',', "").parse().ok())
                         .suffix(" MiB")
                         .speed(8.),
                 );
@@ -580,12 +646,12 @@ impl Dashboard {
                     note(ui, "Driver cache off");
                 } else {
                     ui.monospace(format!(
-                        "{:.2} / {} MiB    {} hits    {} misses    {} evictions",
-                        c.blocks as f64 / 16.,
-                        c.limit_mib,
-                        c.hits,
-                        c.misses,
-                        c.evictions
+                        "{} / {} MiB    {} hits    {} misses    {} evictions",
+                        decimal(c.blocks as f64 / 16., 2),
+                        count(c.limit_mib),
+                        count(c.hits),
+                        count(c.misses),
+                        count(c.evictions)
                     ));
                     ui.add(
                         ProgressBar::new(c.blocks as f32 / (16. * c.limit_mib as f32))
@@ -606,61 +672,26 @@ impl Dashboard {
             }
         });
         card(ui, |ui| {
-            title(ui, "Compression threads");
-            ui.horizontal(|ui| {
-                ui.add(Slider::new(&mut self.edit.threads, 0..=32).show_value(false));
-                ui.monospace(if self.edit.threads == 0 {
-                    format!("Auto ({})", self.edit.workers())
-                } else {
-                    self.edit.threads.to_string()
-                });
-            });
-            note(
-                ui,
-                "Auto uses up to 32 logical processors. Files are compressed in parallel 64 KiB blocks.",
-            );
+            let effective = self.edit.workers();
+            threads::control(ui, &mut self.edit.threads, effective);
             ui.add_space(8.);
-            title(ui, "Global extension rules");
+            title(ui, "Global extension rule");
             note(
                 ui,
-                "Leave the include list empty to allow all extensions. Exclusions take priority. These lists apply to new compression only.",
+                "Separate extensions with spaces or commas. Matching ignores case and applies to new compression only.",
             );
-            ui.strong("Only compress");
-            ui.add(
-                TextEdit::multiline(&mut self.edit.include)
-                    .desired_rows(2)
-                    .font(TextStyle::Monospace)
-                    .hint_text("All extensions")
-                    .desired_width(f32::INFINITY),
-            );
-            ui.horizontal(|ui| {
-                ui.strong("Exclude");
-                if ui.button("Restore defaults").clicked() {
-                    self.edit.exclude = policy::defaults()
-                }
-            });
-            note(
-                ui,
-                "Separate extensions with spaces or commas. Matching ignores case.",
-            );
-            ui.add(
-                TextEdit::multiline(&mut self.edit.exclude)
-                    .font(TextStyle::Monospace)
-                    .desired_rows(7)
-                    .desired_width(f32::INFINITY),
-            );
+            rule_editor(ui, &mut self.edit.rule, true);
             ui.collapsing("Default groups", |ui| {
                 for (name, list) in policy::GROUPS {
                     ui.strong(name);
-                    note(ui, list);
+                    mono_note(ui, list);
                 }
             });
             if primary(ui, "Save settings") {
                 let mut s = self.settings.clone();
                 s.cache_enabled = self.edit.cache_enabled;
                 s.cache_mib = self.edit.cache_mib.clamp(1, zd_wire::MAX_CACHE_MIB);
-                s.include = self.edit.include.clone();
-                s.exclude = self.edit.exclude.clone();
+                s.rule = self.edit.rule.clone();
                 s.threads = self.edit.threads;
                 let r = policy::write(&self.home.join("settings.json"), &s);
                 if r.is_ok() {
@@ -694,6 +725,27 @@ impl eframe::App for Dashboard {
     fn update(&mut self, ctx: &Context, _: &mut eframe::Frame) {
         ctx.request_repaint_after(Duration::from_millis(250));
         self.poll();
+        let online = self.online();
+        if let Some(tray) = &mut self.tray {
+            for action in tray.update(online, &self.stats, self.history.live) {
+                use crate::tray::Action as TrayAction;
+                match action {
+                    TrayAction::Tab(i) => self.tab = i,
+                    TrayAction::Add => self.pick(),
+                    TrayAction::Scan => self.command(Action::Scan),
+                    TrayAction::Flagged(failed) => {
+                        self.tab = 1;
+                        self.failed = failed;
+                        self.notice = if failed {
+                            "Could not add folder. Check the path and overlapping folders."
+                        } else {
+                            "Folder flagged for compression"
+                        }
+                        .into();
+                    }
+                }
+            }
+        }
         CentralPanel::default()
             .frame(Frame::new().fill(BG).inner_margin(22))
             .show(ctx, |ui| {
@@ -730,9 +782,13 @@ pub fn show(flag: Option<&Path>) -> Result<()> {
             }
         }
     }
+    if crate::tray::activate_existing(&home, flag.is_some(), failed) {
+        return Ok(());
+    }
     let icon = eframe::icon_data::from_png_bytes(include_bytes!(
         "../../../ui-design-system/tray/ZstdDrive-tray.png"
     ))?;
+    let brand = eframe::icon_data::from_png_bytes(include_bytes!("../../../assets/logo.png"))?;
     let opts = eframe::NativeOptions {
         viewport: ViewportBuilder::default()
             .with_icon(icon.clone())
@@ -774,18 +830,20 @@ pub fn show(flag: Option<&Path>) -> Result<()> {
             s.visuals.selection.stroke.color = WRITE;
             s.spacing.item_spacing = vec2(10., 7.);
             s.spacing.button_padding = vec2(11., 7.);
+            s.drag_value_text_style = TextStyle::Monospace;
             s.text_styles
                 .insert(TextStyle::Body, FontId::proportional(14.));
         });
         let logo = ctx.load_texture(
             "brand",
             ColorImage::from_rgba_unmultiplied(
-                [icon.width as usize, icon.height as usize],
-                &icon.rgba,
+                [brand.width as usize, brand.height as usize],
+                &brand.rgba,
             ),
-            TextureOptions::LINEAR,
+            TextureOptions::LINEAR.with_mipmap_mode(Some(TextureFilter::Linear)),
         );
         Ok(Box::new(Dashboard {
+            tray: crate::tray::Tray::new(cc),
             home,
             edit: settings.clone(),
             settings,
@@ -877,6 +935,7 @@ mod tests {
         };
         let path = home.path().join("settings.json");
         let mut app = Dashboard {
+            tray: None,
             home: home.path().to_owned(),
             edit: settings.clone(),
             settings,
@@ -902,23 +961,28 @@ mod tests {
         assert_eq!(policy::load(&path).unwrap().cache_limit(), 0);
         click(&mut app, &ctx, "Cache decompressed blocks");
         app.edit.cache_mib = 128;
-        app.edit.include = "txt log".into();
+        click(&mut app, &ctx, "Compress only");
+        assert_eq!(app.edit.rule, Rule::Include(String::new()));
+        app.edit.rule = Rule::Include("txt log".into());
+        click(&mut app, &ctx, "Exclude");
+        assert_eq!(app.edit.rule, Rule::default());
+        click(&mut app, &ctx, "Compress only");
         click(&mut app, &ctx, "Save settings");
         let saved = policy::load(&path).unwrap();
-        assert_eq!(saved.cache_limit(), 128);
-        assert_eq!(saved.include, "txt log");
+        assert_eq!(saved.rule, Rule::Include("txt log".into()));
         app.tab = 1;
         click(&mut app, &ctx, "Extension rules · Global");
-        click(&mut app, &ctx, "Use global list");
-        let rule = app.edit.rules.get_mut(&folder).unwrap();
-        assert_eq!(rule.include.as_deref(), Some("txt log"));
-        assert_eq!(rule.exclude, None);
-        rule.include = Some("json".into());
+        click(&mut app, &ctx, "Use global rule");
+        assert_eq!(app.edit.rules[&folder], saved.rule);
+        click(&mut app, &ctx, "Exclude");
+        app.edit
+            .rules
+            .insert(folder.clone(), Rule::Exclude("txt".into()));
         click(&mut app, &ctx, "Save folder rules");
         let saved = policy::load(&path).unwrap();
         assert!(saved.eligible(&folder, Path::new("config.json")));
         assert!(!saved.eligible(&folder, Path::new("data.txt")));
-        assert_eq!(saved.include, "txt log");
+        assert_eq!(saved.rule, Rule::Include("txt log".into()));
         assert_eq!(saved.cache_limit(), 128);
     }
 }

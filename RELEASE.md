@@ -1,6 +1,6 @@
-# ZstdDrive 0.3.0 · Windows x64 NTFS folder compression
+# ZstdDrive 0.3.1 · Windows x64 NTFS folder compression
 
-The [0.3.0 release](https://github.com/rainxh11/zstd-drive/releases/tag/v0.3.0) ships the desktop app, worker and unsigned Rust minifilter for an isolated test VM. Read the [installation and recovery instructions](ntfs/START-HERE.md) and [Hyper-V results](ntfs/VALIDATION.md). Existing virtual drives require the earlier tools.
+The [0.3.1 release](https://github.com/rainxh11/zstd-drive/releases/tag/v0.3.1) ships the desktop app, worker and unsigned Rust minifilter for an isolated test VM. Read the [installation and recovery instructions](ntfs/START-HERE.md) and [Hyper-V results](ntfs/VALIDATION.md). Existing virtual drives require the earlier tools.
 
 ## Legacy ZDrive v2 storage · 0.2.1
 
