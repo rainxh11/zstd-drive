@@ -1,5 +1,9 @@
 # Build from source
 
+For ZstdDrive 0.3.0, follow the [NTFS app and minifilter build guide](ntfs/README.md#build-on-windows). The commands below build the legacy virtual drive.
+
+## Legacy 0.2.x build
+
 Use stable x86_64-pc-windows-msvc, VS 2022 C++ Build Tools, Windows SDK, LLVM with libclang and WinFsp 2026. WinFsp is a build-time SDK dependency. The packaged application uses a local user-mode library and the bundled Rust kernel driver. Run from the repository root in PowerShell 7. The developer helper applies include paths to this process only.
 
 ~~~powershell

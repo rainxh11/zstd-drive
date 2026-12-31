@@ -1,0 +1,10 @@
+[workspace]
+resolver = "3"
+members = ["app", "wire"]
+exclude = ["filter"]
+
+[profile.dev]
+debug = 0
+
+[profile.release]
+strip = "debuginfo"

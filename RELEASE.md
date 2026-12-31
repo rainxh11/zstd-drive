@@ -1,6 +1,10 @@
-# ZDrive v2 storage · Windows x64 power-user release
+# ZstdDrive 0.3.0 · Windows x64 NTFS folder compression
 
-Version 0.2.1 adds installation, startup and status checks for the Rust filesystem driver in Settings. The GPLv3 application and installer are unsigned. Windows must permit test-signed kernel code to mount drives. Keep backups and use scratch data only. The application includes a test-signed Rust filesystem driver and local WinFsp 2.2 DLL. No separate WinFsp installation is required. The service and display name are both ZstdDrive. The bundled runtime uses only the ZstdDrive service and private disk and network devices. With stock WinFsp running and ZstdDrive absent, the runtime correctly reported missing devices and service. Simultaneous live mounts have not been tested. Setup and desktop startup request elevation for a missing driver. Windows boot settings are never changed. See README.md for requirements and removal.
+The [0.3.0 release](https://github.com/rainxh11/zstd-drive/releases/tag/v0.3.0) ships the desktop app, worker and unsigned Rust minifilter for an isolated test VM. Read the [installation and recovery instructions](ntfs/START-HERE.md) and [Hyper-V results](ntfs/VALIDATION.md). Existing virtual drives require the earlier tools.
+
+## Legacy ZDrive v2 storage · 0.2.1
+
+Version 0.2.1 adds installation, startup and status checks for the Rust filesystem driver in Settings. The GPLv3 application and installer are unsigned. Windows must permit test-signed kernel code to mount drives. Keep backups and use scratch data only. The application includes a test-signed Rust filesystem driver and local WinFsp 2.2 DLL. No separate WinFsp installation is required. The service and display name are both ZstdDrive. The bundled runtime uses only the ZstdDrive service and private disk and network devices. With stock WinFsp running and ZstdDrive absent, the runtime correctly reported missing devices and service. Simultaneous live mounts have not been tested. Setup and desktop startup request elevation for a missing driver. Windows boot settings are never changed. See the [0.2.1 README](https://github.com/rainxh11/zstd-drive/blob/v0.2.1/README.md) for requirements and removal.
 
 In earlier guest tests, the Rust image passed all five VHDX workloads on a guest. Both the Rust driver and stock WinFsp passed 239 of 240 compatibility cases. Both returned error 53 where one network timeout test expected 995. Docker and WSL remain unsupported. The table below includes historical measurements from the earlier stock driver.
 

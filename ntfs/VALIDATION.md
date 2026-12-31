@@ -1,0 +1,66 @@
+# ZstdDrive 0.3.0 shared cache and policy validation
+
+The [cache workload](guest-cache.ps1) and [full file suite](guest-test.ps1) passed on 31 December 2026 in the original isolated Tiny11 Hyper-V guest. The test used a new 2 GiB NTFS VHDX. The host harness stored the log under `ntfs/target/NTFS-752fafcf-b7b4-4503-add3-7d0ca9034387/run.txt`.
+
+| Tested image | SHA-256 |
+| --- | --- |
+| ZstdDrive.exe | `4B8B5AA50A4C8AB143327E2F5FDA4E1248E281FB13350600C83B2795C11FEEAF` |
+| ZdFilter.sys before signing | `977CD9562EDECC26D2C0FEEED0CB00E3D0AF7C959737B524C4B4143D38CCD0CF` |
+| Guest-signed ZdFilter.sys | `75D1385066C3819B36FD288A5EC41FA841048050E7E493D5FF09896F131122A4` |
+
+### Cache effectiveness
+
+A single timed pass read 1,024 buffered 4 KiB regions cycling through 64 distinct blocks on the same compressed file. The disabled run averaged 127.46 µs per read. After warming those blocks, the enabled run averaged 2.26 µs and sent zero read requests to the worker. This measures reuse of an already cached 4 MiB working set. Scattered first touches still required a worker request and averaged 167.91 µs in the median of five separate 16 MiB trials. The first open and read in that benchmark took 429.8 µs.
+
+### Invalidation and correctness
+
+- The guest used the 512 MiB default with old settings. Six reads on reopened handles reused the driver cache. A forced 1 MiB limit held 16 pages and evicted the least recently used page while preserving a recently used page. The test did not fill the full 512 MiB budget.
+- Sixty overwrite rounds checked data through existing and newly opened handles. Tests covered complete blocks, one-byte edits, cross-block writes, multi-packet writes and isolation of unrelated files. Three readers raced 32 writes. All 137,890 reads that began and ended within a stable generation matched it.
+- A handle held open across disable, an uncached mutation and re-enable observed the changed bytes. Four handles verified 6,000 randomized reads while the cache was resized, disabled and re-enabled. The cache reported 144 rejected fills by that stage. The test also exercised deletion and recreation at the same path, append, truncation, zero-filled growth, worker restart, VHDX reattachment and unflagging. At final folder removal there were zero active roots, zero valid cache pages and zero worker errors.
+- Global inclusion, exclusion priority, extensionless files, case-insensitive matches, two simultaneous roots, independent folder overrides, explicit empty exclusions, inheritance, recursive scans, new writes and recovery after rule changes passed. During development, restoring a root left the live list stale. The worker now reloads against the previous list. The test waits for the completed scan count before checking nested files.
+- Thirteen local Rust tests passed, including a 20,000-step LRU comparison, in-flight fill rejection and headless dashboard interactions that saved and reloaded cache and folder settings. Both workspaces passed formatting and Clippy checks with warnings denied. The guest ran the release executable as a worker. An interactive guest UI session was not tested.
+- The guest stayed on the same boot and the harness removed the test driver and signing key. Secure Boot remained off and test signing on in the guest. The driver was never loaded on the host. This remains a disposable-VM build with the [documented I/O limits](README.md#random-access).
+
+## Earlier indexed I/O baseline before the shared cache
+On 31 December 2026 the release worker and x64 minifilter passed [the guest workload](guest-test.ps1) on a new 2 GiB NTFS VHDX in the original isolated Tiny11 Hyper-V guest. The filter attached only to the scratch volume. The host did not load a driver.
+
+| Final image | SHA-256 |
+| --- | --- |
+| ZstdDrive.exe | `19F817CF1AE547A86E04071E10BE1CA9A6D8CCF5B3E7B35550335BF0DA8BFFD3` |
+| ZdFilter.sys before signing | `E8156CC1404596C6FB94BC9A787CFAA8028882CFA8ECB4FB256C1155D56B60C4` |
+| Guest-signed ZdFilter.sys | `65CE64B8E84668A4EBA72E44ECCD842B175A8824100AA4A7C062A37603859FC5` |
+
+## Buffered 4 KiB access
+
+The [offset benchmark](app/src/offsets.rs) alternates plain and compressed trials on identical freshly flushed 16 MiB inputs on the same filtered volume. The plain file remains an ordinary untagged NTFS file. Each column reports the median of five runs at queue depth one. Setup, initial packing and comparisons are outside the timers. Windows caches were not purged. These are application latencies in a VM.
+
+| Operation, microseconds | Plain NTFS | Indexed Zstd | Previous whole-file path |
+| --- | ---: | ---: | ---: |
+| Open and first read near EOF | 72.50 | 414.20 | 50,721.90 |
+| Nearby read, mean of 256 on the same handle | 2.46 | 2.72 | 2.85 |
+| Scattered read, mean of 64 on the same handle | 4.29 | 140.68 | 4.30 |
+| Open, overwrite across two blocks and flush | 2,476.70 | 8,452.30 | 57,352.30 |
+
+The first two columns come from the final paired run. The last column is a separate run of the same trace with the original filter and worker plus benchmark instrumentation. Its paired plain results were 70.70, 2.40, 3.74 and 3,861.10 microseconds respectively. The old path had already restored the entire file for the two open-handle read rows. It repacked the file before the timed write. The indexed file kept its tag across reads and writes. The benchmark verified all sampled bytes and read back the complete file after four overwrites.
+
+The first indexed implementation reopened the alternate stream and revalidated the index on every miss. Scattered reads averaged 266.24 microseconds per operation at the median trial. Reusing the validated stream and index brought that to 140.68 microseconds. A scattered miss still requires a kernel-to-worker round trip and a block decode. Nearby reads can hit the per-handle window.
+
+## Sequential benchmark
+
+Median MiB/s over three 16 MiB passes per setting. The payload including index occupied 95.83% of the logical size of this deterministic input.
+
+| CPU threads | Flushed plain write | Initial compression and verification | Indexed open and sequential read |
+| ---: | ---: | ---: | ---: |
+| 1 | 826.1 | 133.3 | 519.0 |
+| 4 | 901.7 | 181.3 | 549.6 |
+
+## Correctness and limits
+
+- Existing and newly closed files compressed. Unicode paths, case variants, an excluded MP4, a small file, hard links, incompressible data and timestamps passed. Allocation on a separate deliberately repetitive 8,388,620-byte file went from 8,392,704 bytes to 20,480 bytes across both streams. The unnamed data stream occupied zero bytes.
+- An ordinary read failed with the worker offline. After VHDX reattachment the three initial hashes matched `AF0F63D899561540729B77EDE4DE241B03C6107CF8A09609420C2378AD00C7D5`. The files retained their tags. The worker recorded 387 read requests and zero whole-file restorations at this point.
+- A second handle wrote across a 64 KiB boundary while the reader remained open. Its next read saw the change. The test truncated the file to 131,073 bytes, grew it to 262,153, then wrote at offset 327,689. It verified every byte and the zero-filled gap after restarting the worker and again after explicit folder removal. Append, near-EOF short reads, reads at and beyond EOF, and offline recovery with the driver unloaded also passed.
+- During development a shared receive wait timed out, and a later test rejected the allocation-size step of SetLength. The final run used separate overlapped receive events and handled both file length and allocation size. It finished with no worker errors. Eight Rust tests passed, including unrelated-block corruption, unchanged index entries and a simulated torn header. Formatting and Clippy passed with warnings denied.
+- Guest Explorer registration and removal passed. The guest stayed on the same boot during the workload. The test detached the VHDX, removed the service and temporary signing key, and verified guest Secure Boot off and test signing on.
+- The guest exercised the worker in the release GUI executable. The updated benchmark panel was not driven interactively in the VM. This run does not qualify memory mapping, concurrent writer stress, low-space or actual power-failure recovery, Driver Verifier, production signing or host volumes.
+
+The harness saves the complete logs in the ignored `ntfs/target/NTFS-*` directories. The final run was `69cd5595-be06-4587-a5e6-ab044df46de1`. The whole-file comparison was `1c579488-1366-4039-a13f-a4b451efc6d9` and the first indexed comparison was `be2fa049-04f5-4e7c-a89b-05bc846a76d0`.

@@ -1,0 +1,27 @@
+[package]
+name = "zd-folders"
+version = "0.3.0"
+edition = "2024"
+publish = false
+
+[[bin]]
+name = "ZstdDrive"
+path = "src/main.rs"
+
+[dependencies]
+zd-wire = { path = "../wire" }
+anyhow = "1"
+serde = {version="1", features=["derive"]}
+serde_json = "1"
+tempfile = "3"
+zstd = "0.13"
+blake3 = "1"
+rayon = "1"
+getrandom = "0.4"
+eframe = { version="0.33", default-features=false, features=["default_fonts","glow"] }
+rfd = "0.15"
+windows-registry = "0.6"
+windows-sys = { version="0.61", features=["Win32_Foundation","Win32_Storage_FileSystem","Win32_Storage_InstallableFileSystems","Win32_System_IO","Win32_System_Ioctl","Win32_Security","Win32_System_Threading","Win32_UI_WindowsAndMessaging","Win32_UI_Shell"] }
+
+[build-dependencies]
+embed-resource = "3"

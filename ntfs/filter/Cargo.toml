@@ -1,0 +1,19 @@
+[package]
+name = "zd-filter"
+version = "0.3.0"
+edition = "2024"
+publish = false
+
+[workspace]
+
+[dependencies]
+zd-wire = { path="../wire" }
+
+[build-dependencies]
+bindgen = { version="=0.72.1", default-features=false, features=["runtime"] }
+
+[profile.release]
+panic = "abort"
+codegen-units = 1
+lto = "fat"
+debug = 2
