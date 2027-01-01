@@ -242,7 +242,7 @@ impl Menu {
                                 divider(ui);
                             }
                             let label = if id == EXIT && info.online {
-                                "Exit and keep worker running"
+                                "Exit and keep filter running"
                             } else {
                                 title
                             };

@@ -7,10 +7,9 @@ use crate::{
     policy::{self, Rule, Settings},
     shell,
 };
-use anyhow::{Result, ensure};
+use anyhow::Result;
 use egui::*;
 use std::{
-    fs,
     path::{Path, PathBuf},
     time::{Duration, Instant},
 };
@@ -147,6 +146,7 @@ pub(crate) struct Dashboard {
     home: PathBuf,
     settings: Settings,
     stats: Stats,
+    telemetry: Option<crate::telemetry::View>,
     history: History,
     range: u64,
     tab: usize,
@@ -158,11 +158,12 @@ pub(crate) struct Dashboard {
     edit: Settings,
     logo: TextureHandle,
     pending_restore: Option<usize>,
-    starting: Option<Instant>,
+    starting: Option<std::thread::JoinHandle<Result<Vec<crate::engine::Bench>>>>,
+    reapply: bool,
 }
 impl Dashboard {
     fn online(&self) -> bool {
-        now().abs_diff(self.stats.heartbeat) < 2500
+        now().abs_diff(self.stats.heartbeat) < 3500
     }
     fn report(&mut self, result: Result<()>, ok: &str) {
         self.failed = result.is_err();
@@ -172,42 +173,67 @@ impl Dashboard {
         };
     }
     fn command(&mut self, action: Action) {
-        let p = self.home.join("action.json");
-        let result = (|| {
-            ensure!(self.online(), "Connect the worker first");
-            ensure!(
-                !p.exists() && self.stats.task.is_empty(),
-                "A task is already running"
-            );
-            policy::write(&p, &action)
-        })();
-        self.report(result, "Request sent to the worker");
+        if self.starting.is_some() {
+            if matches!(action, Action::Apply) {
+                self.reapply = true;
+            } else {
+                self.report(
+                    Err(anyhow::anyhow!("A control request is still running")),
+                    "",
+                );
+            }
+            return;
+        }
+        self.starting = Some(std::thread::spawn(move || shell::command(action)));
+        self.report(Ok(()), "Waiting for ZdFilter…");
+    }
+    fn apply_if_connected(&mut self) {
+        if self.online() || self.starting.is_some() {
+            self.command(Action::Apply)
+        }
     }
     fn poll(&mut self) {
-        if self.refresh.elapsed() < Duration::from_millis(250) {
+        if self.starting.as_ref().is_some_and(|t| t.is_finished())
+            && let Some(t) = self.starting.take()
+        {
+            match t
+                .join()
+                .unwrap_or_else(|_| Err(anyhow::anyhow!("Driver command stopped")))
+            {
+                Ok(rows) => {
+                    if !rows.is_empty() {
+                        self.stats.benchmark = rows;
+                    }
+                    self.reload_settings();
+                    self.report(Ok(()), "Driver command completed");
+                }
+                Err(e) => self.report(Err(e), ""),
+            }
+            if std::mem::take(&mut self.reapply) {
+                self.command(Action::Apply)
+            }
+        }
+        if self.refresh.elapsed() < Duration::from_secs(1) {
             return;
         }
         self.refresh = Instant::now();
-        if let Ok(b) = fs::read(self.home.join("status.json"))
-            && let Ok(s) = serde_json::from_slice(&b)
-        {
+        if self.telemetry.is_none() {
+            self.telemetry = crate::telemetry::View::reader().ok();
+        }
+        if let Some(mut s) = self.telemetry.as_ref().and_then(|v| v.read()) {
+            if s.policy_id != self.stats.policy_id {
+                self.reload_settings();
+            }
+            s.benchmark = std::mem::take(&mut self.stats.benchmark);
             self.stats = s;
             if self.online() {
                 self.history.push(&self.stats);
-                if self.starting.take().is_some() {
-                    self.report(Ok(()), "Filter connected")
-                }
+            } else {
+                self.telemetry = None;
             }
         }
-        if let Some(t) = self.starting
-            && (self.home.join("error.txt").is_file() || t.elapsed().as_secs() >= 25)
-        {
-            self.starting = None;
-            self.failed = true;
-            self.notice = fs::read_to_string(self.home.join("error.txt")).unwrap_or_else(|_| {
-                "Connection timed out. Check the Windows service and Code Integrity logs.".into()
-            });
-        }
+    }
+    fn reload_settings(&mut self) {
         if let Ok(s) = policy::load(&self.home.join("settings.json")) {
             self.settings = s
         }
@@ -304,21 +330,7 @@ impl Dashboard {
                             && self.starting.is_none()
                             && primary(ui, "Connect filter")
                         {
-                            let res = (|| {
-                                let p = self.home.join("settings.json");
-                                if !p.exists() {
-                                    policy::write(&p, &self.settings)?
-                                }
-                                let _ = fs::remove_file(self.home.join("error.txt"));
-                                shell::start(&self.home)
-                            })();
-                            if res.is_ok() {
-                                self.starting = Some(Instant::now())
-                            }
-                            self.report(
-                                res,
-                                "Checking ZdFilter, installing or starting it if needed…",
-                            );
+                            self.command(Action::Apply);
                         }
                     });
                 });
@@ -430,7 +442,7 @@ impl Dashboard {
                 self.command(Action::Scan)
             }
             let folders = self.settings.folders.len();
-            let threads = self.settings.workers();
+            let threads = self.settings.compression_threads();
             mono_note(
                 ui,
                 format!(
@@ -442,22 +454,55 @@ impl Dashboard {
                 ),
             );
         });
+        if self.online() {
+            mono_note(
+                ui,
+                format!(
+                    "Driver file writes   ·   {} MiB   ·   {} files skipped for low savings",
+                    decimal(s.file_write_bytes as f64 / 1048576., 2),
+                    count(s.rejected_files),
+                ),
+            );
+            if s.deferred > 0 || s.retry_attempts > 0 {
+                mono_note(
+                    ui,
+                    format!(
+                        "Busy files   ·   {} waiting   ·   {} retries",
+                        count(s.deferred),
+                        count(s.retry_attempts)
+                    ),
+                );
+            }
+            if s.retry_dropped > 0 {
+                ui.colored_label(
+                    WARN,
+                    RichText::new(format!(
+                        "{} retries could not be queued. Use Scan now after the files close.",
+                        count(s.retry_dropped)
+                    ))
+                    .monospace(),
+                );
+            }
+        }
         note(
             ui,
-            "Worker totals include benchmarks. Cache hits are counted separately.",
+            "Totals include benchmarks and restores. File writes count data requested from NTFS.",
         );
         if self.online() && s.cache.limit_mib > 0 {
             mono_note(
                 ui,
                 format!(
-                    "Driver cache   ·   {} hits   ·   {} MiB served without the worker",
+                    "Driver cache   ·   {} hits   ·   {} MiB served from RAM",
                     count(s.cache.hits),
                     decimal(s.cache.hit_bytes as f64 / 1048576., 1)
                 ),
             );
         }
         if !self.online() {
-            ui.colored_label(WARN,"Compressed files need the worker and driver to open. Only use disposable test data.");
+            ui.colored_label(
+                WARN,
+                "Compressed files require the loaded filter. Only use disposable test data.",
+            );
         }
     }
     fn pick(&mut self) {
@@ -471,6 +516,7 @@ impl Dashboard {
                 .and_then(|_| policy::write(&self.home.join("settings.json"), &s));
             if r.is_ok() {
                 self.settings = s;
+                self.apply_if_connected();
                 self.tab = 1;
             }
             self.report(r, "Folder flagged for compression");
@@ -487,7 +533,7 @@ impl Dashboard {
         });
         note(
             ui,
-            "The worker scans subfolders and compresses eligible files after writes. Reads and writes use indexed 64 KiB blocks.",
+            "The driver scans subfolders and compresses eligible files after writes. Reads and writes use indexed 64 KiB blocks.",
         );
         ui.add_space(8.);
         if self.settings.folders.is_empty() {
@@ -523,7 +569,7 @@ impl Dashboard {
                             if self.online() {
                                 "Removal restores all tagged files first."
                             } else {
-                                "Waiting for the worker"
+                                "Waiting for the filter"
                             },
                         );
                     }
@@ -549,6 +595,7 @@ impl Dashboard {
                                 let r = policy::write(&self.home.join("settings.json"), &s);
                                 if r.is_ok() {
                                     self.settings = s;
+                                    self.apply_if_connected();
                                 }
                                 self.report(r, "Folder rules saved");
                             }
@@ -559,7 +606,7 @@ impl Dashboard {
         }
         note(
             ui,
-            "Keep the worker running while any folder is flagged. Restore files before moving them outside the selected folder or uninstalling the driver.",
+            "Restore files before moving them outside the selected folder or uninstalling the driver.",
         );
     }
     fn benchmark(&mut self, ui: &mut Ui) {
@@ -743,12 +790,13 @@ impl Dashboard {
                 let r = policy::write(&self.home.join("settings.json"), &s);
                 if r.is_ok() {
                     self.settings = s;
+                    self.apply_if_connected();
                 }
                 self.report(r, "Cache settings saved");
             }
         });
         card(ui, |ui| {
-            let effective = self.edit.workers();
+            let effective = self.edit.compression_threads();
             threads::control(ui, &mut self.edit.threads, effective);
             ui.add_space(8.);
             title(ui, "Global extension rule");
@@ -772,6 +820,7 @@ impl Dashboard {
                 let r = policy::write(&self.home.join("settings.json"), &s);
                 if r.is_ok() {
                     self.settings = s;
+                    self.apply_if_connected();
                 }
                 self.report(r, "Settings saved");
             }
@@ -816,6 +865,10 @@ impl Dashboard {
                     TrayAction::Add => self.pick(),
                     TrayAction::Scan => self.command(Action::Scan),
                     TrayAction::Flagged(failed) => {
+                        self.reload_settings();
+                        if !failed {
+                            self.apply_if_connected();
+                        }
                         self.tab = 1;
                         self.failed = failed;
                         self.notice = if failed {
@@ -887,6 +940,12 @@ pub fn show(flag: Option<&Path>) -> Result<()> {
         return Ok(());
     }
     let flagged = flag.is_some();
+    let apply_flag = flagged
+        && !failed
+        && crate::telemetry::View::reader()
+            .ok()
+            .and_then(|v| v.read())
+            .is_some_and(|s| now().abs_diff(s.heartbeat) < 3500);
     let brand = crate::desktop::image(include_bytes!("../../../assets/logo.png"), 192)?;
     crate::desktop::run(Box::new(move |root, popup| {
         let logo = root
@@ -899,6 +958,7 @@ pub fn show(flag: Option<&Path>) -> Result<()> {
             edit: settings.clone(),
             settings,
             stats: Default::default(),
+            telemetry: None,
             history: Default::default(),
             range: 1,
             tab: usize::from(flagged),
@@ -909,7 +969,8 @@ pub fn show(flag: Option<&Path>) -> Result<()> {
             selected: 0,
             logo,
             pending_restore: None,
-            starting: None,
+            starting: apply_flag.then(|| std::thread::spawn(|| shell::command(Action::Apply))),
+            reapply: false,
         })
     }))
 }
@@ -1010,24 +1071,15 @@ mod tests {
             );
         }
     }
-    #[test]
-    fn dashboard_saves_cache_and_independent_folder_rules() {
-        let home = tempfile::tempdir().unwrap();
-        let ctx = Context::default();
-        ctx.style_mut(|style| style.animation_time = 0.);
-        let folder = home.path().join("sample");
-        let settings = Settings {
-            folders: vec![folder.clone()],
-            ..Default::default()
-        };
-        let path = home.path().join("settings.json");
-        let mut app = Dashboard {
+    fn dashboard(home: &Path, ctx: &Context, settings: Settings) -> Dashboard {
+        Dashboard {
             chrome: None,
             tray: None,
-            home: home.path().to_owned(),
+            home: home.to_owned(),
             edit: settings.clone(),
             settings,
             stats: Stats::default(),
+            telemetry: None,
             history: History::default(),
             range: 1,
             tab: 3,
@@ -1043,7 +1095,57 @@ mod tests {
             ),
             pending_restore: None,
             starting: None,
+            reapply: false,
+        }
+    }
+    #[test]
+    fn dashboard_polls_read_only_ram_once_per_second_and_ignores_incomplete_updates() {
+        let home = tempfile::tempdir().unwrap();
+        let mut app = dashboard(home.path(), &Context::default(), Settings::default());
+        let page = crate::telemetry::View::fixture();
+        assert!(page.read().is_none());
+        app.telemetry = Some(page);
+        let publish = |app: &Dashboard, seq, bytes| {
+            app.telemetry.as_ref().unwrap().simulate_publication(
+                seq,
+                zd_wire::Counters {
+                    heartbeat: now(),
+                    file_write_bytes: bytes,
+                    ..Default::default()
+                },
+            );
         };
+        publish(&app, 2, 7);
+        app.refresh = Instant::now() - Duration::from_millis(500);
+        app.poll();
+        assert_eq!(app.stats.file_write_bytes, 0);
+        app.refresh = Instant::now() - Duration::from_secs(1);
+        app.poll();
+        assert_eq!(app.stats.file_write_bytes, 7);
+        publish(&app, 3, 99);
+        app.refresh = Instant::now() - Duration::from_secs(1);
+        app.poll();
+        assert_eq!(app.stats.file_write_bytes, 7);
+        publish(&app, 4, 123);
+        app.poll();
+        assert_eq!(app.stats.file_write_bytes, 7);
+        app.refresh = Instant::now() - Duration::from_secs(1);
+        app.poll();
+        assert_eq!(app.stats.file_write_bytes, 123);
+        assert_eq!(home.path().read_dir().unwrap().count(), 0);
+    }
+    #[test]
+    fn dashboard_saves_cache_and_independent_folder_rules() {
+        let home = tempfile::tempdir().unwrap();
+        let ctx = Context::default();
+        ctx.style_mut(|style| style.animation_time = 0.);
+        let folder = home.path().join("sample");
+        let settings = Settings {
+            folders: vec![folder.clone()],
+            ..Default::default()
+        };
+        let path = home.path().join("settings.json");
+        let mut app = dashboard(home.path(), &ctx, settings);
         click(&mut app, &ctx, "Cache decompressed blocks");
         click(&mut app, &ctx, "Save cache settings");
         assert_eq!(policy::load(&path).unwrap().cache_limit(), 0);

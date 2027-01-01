@@ -1,4 +1,4 @@
-# Windows desktop smoke test. No driver, worker, shell installation or global input.
+# Windows desktop smoke test. No driver, shell installation or global input.
 [CmdletBinding()]
 param([string]$Exe="$PSScriptRoot\target\debug\ZstdDrive.exe")
 $ErrorActionPreference='Stop'
@@ -123,7 +123,7 @@ try{
     "Custom popup opened"
     Send-MenuKey 0x53
     Start-Sleep -Milliseconds 100
-    if((Test-Path "$homeDir\ZstdDrive\NTFS\action.json") -or ![ZdTrayCheck]::IsWindowVisible($menu)){throw 'Offline scan must be disabled'}
+    if(![ZdTrayCheck]::IsWindowVisible($menu)){throw 'Offline scan must be disabled'}
     Send-MenuKey 0x1b
     Wait-MenuClosed
     Show-TrayMenu
@@ -134,17 +134,7 @@ try{
     Wait-MenuClosed
     Wait-TrayCheck {[ZdTrayCheck]::IsWindowVisible($handle)} 'open settings'
     Hide-Dashboard
-    # Replay just one heartbeat in the private profile while the window is hidden.
-    $status=@{heartbeat=[DateTimeOffset]::UtcNow.ToUnixTimeMilliseconds();active=1;packed=0;recalled=0;input=0;stored=0;output=0;pack_secs=0;read_secs=0;errors=0;last_error="";task="";benchmark=@();hints=0}
-    $status | ConvertTo-Json | Set-Content "$homeDir\ZstdDrive\NTFS\status.json" -Encoding utf8
-    Start-Sleep -Milliseconds 1400
-    Show-TrayMenu
-    Send-MenuKey 0x53
-    Wait-MenuClosed
-    Wait-TrayCheck {Test-Path -LiteralPath "$homeDir\ZstdDrive\NTFS\action.json"} 'scan request'
-    $action=Get-Content "$homeDir\ZstdDrive\NTFS\action.json" -Raw | ConvertFrom-Json
-    if($action -ne 'Scan'){throw "Unexpected worker action $action"}
-    Hide-Dashboard
+    # Live commands are exercised only by the guest with the real driver.
     Show-TrayMenu
     Send-MenuKey 0x58
     if(!$app.WaitForExit(5000) -or $app.ExitCode){throw "Exit ZstdDrive did not close the dashboard"}

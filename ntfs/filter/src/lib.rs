@@ -19,15 +19,25 @@ use core::{
     sync::atomic::{AtomicUsize, Ordering},
 };
 mod cache;
+extern crate alloc;
+mod codec;
+mod control;
+mod disk;
+mod index;
+mod jobs;
+mod retry;
+use disk::{BAD, INVALID, KResult, OOM, bytes, reserve};
 mod io;
 use wdk::*;
 use zd_wire::*;
 
 static mut FILTER: PFLT_FILTER = null_mut();
 static mut SERVER: PFLT_PORT = null_mut();
-// FltSendMessage and FltCloseClientPort must receive the SAME pointer-to-port.
 static mut CLIENT: PFLT_PORT = null_mut();
-static WORKER: AtomicUsize = AtomicUsize::new(0);
+unsafe extern "C" {
+    fn zd_start() -> i32;
+    fn zd_stop();
+}
 
 #[panic_handler]
 fn panic(_: &core::panic::PanicInfo) -> ! {
@@ -55,14 +65,11 @@ unsafe extern "C" fn connect(
     unsafe {
         *cookie = null_mut();
         CLIENT = port;
-        WORKER.store(PsGetCurrentProcessId() as usize, Ordering::Release);
     }
     0
 }
 unsafe extern "C" fn disconnect(_: PVOID) {
-    WORKER.store(0, Ordering::Release);
     unsafe { FltCloseClientPort(FILTER, addr_of_mut!(CLIENT)) }
-    cache::shutdown();
 }
 unsafe extern "C" fn unload(_: u32) -> i32 {
     if !io::begin_unload() {
@@ -70,8 +77,13 @@ unsafe extern "C" fn unload(_: u32) -> i32 {
     }
     unsafe {
         FltCloseCommunicationPort(SERVER);
+        FltCloseClientPort(FILTER, addr_of_mut!(CLIENT));
+        control::shutdown();
+        zd_stop();
         FltUnregisterFilter(FILTER);
+        jobs::release();
     }
+    codec::drain();
     cache::shutdown();
     0
 }
@@ -82,17 +94,15 @@ unsafe extern "C" fn cleanup(
     _: *mut PVOID,
 ) -> i32 {
     unsafe {
-        let pid = WORKER.load(Ordering::Acquire);
         let file = (*objects).FileObject;
-        if pid != 0 && !file.is_null() && KeGetCurrentIrql() == 0 && io::close(objects) {
+        if !file.is_null() && KeGetCurrentIrql() == 0 && io::close(objects) {
             return 1;
         }
-        if pid != 0
+        if jobs::active()
             && !file.is_null()
             && (*file).DeletePending == 0
             && (*file).Flags & 0x1000 != 0
             && KeGetCurrentIrql() == 0
-            && FltGetRequestorProcessId(data) as usize != pid
         {
             let mut name = null_mut();
             if FltGetFileNameInformation(
@@ -115,9 +125,7 @@ unsafe extern "C" fn create(
 ) -> i32 {
     unsafe {
         let opts = (*(*data).Iopb).Parameters.Create.Options;
-        if WORKER.load(Ordering::Acquire) == 0
-            || opts & (FILE_OPEN_REPARSE_POINT | FILE_DIRECTORY_FILE | FILE_OPEN_BY_FILE_ID) != 0
-        {
+        if opts & (FILE_OPEN_REPARSE_POINT | FILE_DIRECTORY_FILE | FILE_OPEN_BY_FILE_ID) != 0 {
             return 1;
         }
         let mut name = null_mut();
@@ -205,6 +213,11 @@ pub unsafe extern "system" fn DriverEntry(driver: PDRIVER_OBJECT, _path: PUNICOD
         if status < 0 {
             return status;
         }
+        status = zd_start();
+        if status < 0 {
+            FltUnregisterFilter(FILTER);
+            return status;
+        }
         let mut sd = null_mut();
         status = FltBuildDefaultSecurityDescriptor(&mut sd, FLT_PORT_ALL_ACCESS);
         if status >= 0 {
@@ -228,7 +241,7 @@ pub unsafe extern "system" fn DriverEntry(driver: PDRIVER_OBJECT, _path: PUNICOD
                 null_mut(),
                 Some(connect),
                 Some(disconnect),
-                Some(cache::message),
+                Some(control::message),
                 1,
             );
             FltFreeSecurityDescriptor(sd);
@@ -240,6 +253,7 @@ pub unsafe extern "system" fn DriverEntry(driver: PDRIVER_OBJECT, _path: PUNICOD
             }
         }
         if status < 0 {
+            zd_stop();
             FltUnregisterFilter(FILTER)
         }
 

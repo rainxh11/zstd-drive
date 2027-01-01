@@ -9,18 +9,21 @@
 </p>
 
 <p align="center">
-  <a href="https://github.com/rainxh11/zstd-drive/releases/download/v0.3.3/ZstdDrive-0.3.3-windows-x64.zip"><strong>Download 0.3.3 for Windows x64</strong></a> ·
-  <a href="https://github.com/rainxh11/zstd-drive/releases/tag/v0.3.3">Release notes and checksums</a> ·
+  <a href="https://github.com/rainxh11/zstd-drive/releases/download/v0.4.1/ZstdDrive-0.4.1-windows-x64.zip"><strong>Download 0.4.1 for Windows x64</strong></a> ·
+  <a href="https://github.com/rainxh11/zstd-drive/releases/tag/v0.4.1">Release notes and checksums</a> ·
   <a href="#install-with-scoop">Scoop</a> ·
   <a href="#try-it-in-a-vm">Setup</a> ·
   <a href="#benchmarks">Benchmarks</a> ·
   <a href="#restore-and-recover">Recovery</a>
 </p>
 
-Choose an NTFS folder and keep using its existing path. ZstdDrive compresses eligible files in place. Its Rust minifilter and CPU worker use an index of **64 KiB blocks** so an application can read or update part of a file without unpacking the rest. No virtual drive, container or extra drive letter is required.
+> [!IMPORTANT]
+> **New in 0.4.1** — The filter handles compression, indexed I/O and busy-file retries after you exit the dashboard. The dashboard reads statistics from shared memory once a second. See the [isolated VHDX results](ntfs/VALIDATION.md) for measured write counts.
+
+Choose an NTFS folder and keep using its existing path. ZstdDrive compresses eligible files in place. Its Rust minifilter uses an index of **64 KiB blocks** so an application can read or update part of a file without unpacking the rest. No virtual drive, container or extra drive letter is required.
 
 > [!WARNING]
-> **Use disposable data in an isolated Windows 11 x64 test VM.** The bundled driver is test-signed and uses experimental filter identifiers. Windows must permit test-signed drivers. Normal access to compressed files requires the loaded driver and a running worker. Keep independent backups. Do not use system folders, live virtual disks, databases or important files.
+> **Use disposable data in an isolated Windows 11 x64 test VM.** The bundled driver is test-signed and uses experimental filter identifiers. Windows must permit test-signed drivers. Normal access to compressed files requires the loaded driver on the volume. Keep independent backups. Do not use system folders, live virtual disks, databases or important files.
 
 ![ZstdDrive Overview showing two active NTFS folders, compression and read throughput, peak speeds and driver cache hits](assets/screenshots/overview.png)
 
@@ -46,7 +49,7 @@ The paired trials used identical 16 MiB files on the same filtered volume. Nearb
 
 ## Try it in a VM
 
-Upgrading from an earlier 0.3.x release? First [restore the test folders and remove the previous service](#restore-and-recover). Install the new dashboard, worker and driver together. The app converts previous two-list configurations to a single effective rule.
+Upgrading from an earlier 0.3.x release? First [restore the test folders and remove the previous service](#restore-and-recover). Install the matching dashboard and driver together. The app converts previous two-list configurations to a single effective rule.
 
 Use a disposable, single-user Windows 11 x64 VM with an NTFS scratch disk. It requires Secure Boot off and [Windows test signing enabled](https://learn.microsoft.com/en-us/windows-hardware/drivers/install/the-testsigning-boot-configuration-option). These settings reduce boot protection. The installer leaves boot policy unchanged.
 
@@ -66,19 +69,21 @@ For an existing installation, [restore and remove](#restore-and-recover) the pre
 
 ### Install from the ZIP
 
-Download the [Windows x64 ZIP](https://github.com/rainxh11/zstd-drive/releases/download/v0.3.3/ZstdDrive-0.3.3-windows-x64.zip) and compare its SHA-256 with [SHA256SUMS.txt](https://github.com/rainxh11/zstd-drive/releases/download/v0.3.3/SHA256SUMS.txt). Extract it into a fresh administrator-controlled folder in the guest.
+Download the [Windows x64 ZIP](https://github.com/rainxh11/zstd-drive/releases/download/v0.4.1/ZstdDrive-0.4.1-windows-x64.zip) and compare its SHA-256 with [SHA256SUMS.txt](https://github.com/rainxh11/zstd-drive/releases/download/v0.4.1/SHA256SUMS.txt). Extract it into a fresh administrator-controlled folder in the guest.
 
 ### Connect the filter
 
-Open **ZstdDrive** and choose **Connect filter**. Approve Windows elevation. The worker installs its embedded image under `%SystemRoot%\System32\drivers\ZdFilter.sys` and registers the demand-start `ZdFilter` service if missing. It starts the matching stopped filter or connects to an already running filter. The service stays outside Scoop's version directories. After a reboot, click **Connect filter** again.
+Open **ZstdDrive** and choose **Connect filter**. Approve Windows elevation. The setup command installs its embedded image under `%SystemRoot%\System32\drivers\ZdFilter.sys` and registers the demand-start `ZdFilter` service if missing. It starts the matching stopped filter or connects to an already running filter. The service stays outside Scoop's version directories. After a reboot, click **Connect filter** again.
 
 Choose **Folders → Add folder** to select disposable test files. If Windows blocks the test signature, use a properly configured test VM. The app does not change Secure Boot, test signing or trusted roots. Install the [Visual C++ v14 x64 runtime](https://aka.ms/vc14/vc_redist.x64.exe) if needed.
 
-See the [package guide](ntfs/START-HERE.md) for removal and recovery. The automatic installer in 0.3.3 has not been runtime-tested. Benchmarks and validation records refer to earlier builds.
+See the [package guide](ntfs/START-HERE.md) for removal and recovery. The 0.4.1 driver and controller passed the [Hyper-V workload](ntfs/VALIDATION.md). The benchmark charts and screenshots above use the earlier 0.3.2 build.
 
 ## Choose what gets compressed
 
-The worker scans each selected folder and its subfolders. It checks new files after writers close them and periodically rescans for missed changes. **Scan now** runs a scan on demand.
+The driver scans selected folders recursively when you change folder rules and checks modified files after writers close them. It measures the indexed size in RAM before creating a compressed stream. There is no periodic rescan. **Scan now** runs a scan on demand.
+
+**Busy files** retry individually after 1–2 seconds, then 2–4 seconds, then 4–8 seconds. The driver doubles the delay window and adds jitter up to a [one-hour cap](ntfs/README.md#busy-files). You can close the dashboard while the filter waits.
 
 | Control | Behavior |
 | --- | --- |
@@ -97,7 +102,7 @@ Files must be between 64 KiB and 1 GiB and save more than 8 KiB after indexing. 
 
 A 4 KiB read that fits inside one block needs at most one block decode. A write spanning two blocks preserves the untouched bytes on either side. Complete aligned overwrites skip reading the old block. Updates write replacement blocks and a checksummed index before publishing the new generation.
 
-The driver shares a **512 MiB decompressed-block cache** across handles by default. It allocates data buffers on demand and evicts the least recently used blocks. A hit avoids a worker round trip. Writes invalidate affected entries across handles. Change the limit from 1 to 4,096 MiB or turn caching off in **Settings**. Changing the limit clears cached data.
+The driver shares a **512 MiB decompressed-block cache** across handles by default. It allocates data buffers on demand and evicts the least recently used blocks. A hit avoids reading and decoding the stored block. Writes invalidate affected entries across handles. Change the limit from 1 to 4,096 MiB or turn caching off in **Settings**. Changing the limit clears cached data.
 
 <details>
 <summary>See the cache, compression threads, extension rules and Explorer controls</summary>
@@ -106,19 +111,19 @@ The driver shares a **512 MiB decompressed-block cache** across handles by defau
 
 </details>
 
-**Compatibility.** Version 0.3.3 targets buffered file I/O. Memory mapping is blocked on indexed handles. Renaming through those handles, unbuffered access, competing writers and byte-range locking have limitations. Index publication and changes to NTFS file length are separate operations. Read the [storage and I/O details](ntfs/README.md#random-access) before choosing a workload.
+**Compatibility.** Version 0.4.1 targets buffered file I/O. Memory mapping is blocked on indexed handles. Renaming through those handles, unbuffered access, competing writers and byte-range locking have limitations. Index publication and changes to NTFS file length are separate operations. Read the [storage and I/O details](ntfs/README.md#random-access) before choosing a workload.
 
 ## Desktop and tray
 
 Drag the custom caption to move the window or double-click it to maximize and restore. **Settings → Acrylic opacity** controls the background tint from 60% to 100%. Choose **Reduce transparency** for a solid background and **Save appearance** to remember the choice.
 
-Closing the dashboard hides it in the Windows notification area. Click the icon to reopen it. Right-click for the custom menu with worker status, transfer speeds and cache usage. Use the arrow keys and Enter, or press the letter at the right of a row. Escape dismisses the menu. Exiting the dashboard leaves the worker available for tagged files.
+Closing the dashboard hides it in the Windows notification area. Click the icon to reopen it. Right-click for the custom menu with filter status, transfer speeds and cache usage. Use the arrow keys and Enter, or press the letter at the right of a row. Escape dismisses the menu. Exiting the dashboard leaves the driver running independently.
 
 ![Custom tray menu showing the active folder count, read and compression speeds, cache hits, commands and keyboard shortcuts](assets/screenshots/tray.png)
 
 ## Measure performance
 
-**Overview** shows compression and read speeds over one, five or sixty minutes. The active average counts processing time. The peak uses samples taken while the dashboard is open. Cache hits are counted separately from worker throughput.
+**Overview** shows compression and read speeds over one, five or sixty minutes. The active average counts processing time. The peak uses samples taken while the dashboard is open. Read throughput includes cache hits.
 
 **Benchmark** writes temporary files in a selected folder, compares one CPU thread with the configured thread count and verifies the recovered bytes. It also measures 4 KiB offset reads and a flushed write against identical plain NTFS files. Nearby reads can hit the cache. First touches and scattered reads may be substantially slower than plain NTFS.
 
@@ -129,15 +134,15 @@ Closing the dashboard hides it in the Windows notification area. Click the icon 
 
 </details>
 
-The [Hyper-V validation record](ntfs/VALIDATION.md) includes cache eviction, overlapping reads and writes, worker restart, truncation, zero-filled growth, VHDX reattachment and recovery with the driver unloaded.
+The [Hyper-V validation record](ntfs/VALIDATION.md) covers busy-file retries, idle writes, cache eviction, overlapping reads and writes, truncation, zero-filled growth, VHDX reattachment and recovery with the driver unloaded.
 
 ## Restore and recover
 
 Compressed data lives in the file's `:ZstdDrive.030` NTFS alternate stream. The main stream is sparse and a reparse tag identifies the format. **Never delete the tag or strip alternate streams.** Restore files before moving them outside a selected folder, changing drive letters, copying them to another filesystem or using backup software that omits streams.
 
-- **Normal removal** — Choose **Folders → Remove → Restore and remove** for each folder. Verify the restored contents, remove the Explorer integration and disconnect the worker. Only then unload and remove the service with `fltmc.exe unload ZdFilter` and `sc.exe delete ZdFilter` in elevated guest PowerShell. Remove the installed file only if it matches the package hash in `IMAGES.txt`.
-- **Worker unavailable** — Preserve the entire VHDX. Reconnect the worker or use [offline recovery](ntfs/README.md#recovery) on a copy with enough space for the restored contents. The recovery command works with the filter unloaded.
-- **Coming from 0.2.x** — Before updating through Scoop, use the [matching legacy tools](https://github.com/rainxh11/zstd-drive/releases/tag/v0.2.1) to export and verify your `.zdrive` data. Version 0.3.3 cannot open those containers.
+- **Normal removal** — Choose **Folders → Remove → Restore and remove** for each folder. Verify the restored contents, remove the Explorer integration and disconnect the controller. Only then unload and remove the service with `fltmc.exe unload ZdFilter` and `sc.exe delete ZdFilter` in elevated guest PowerShell. Remove the installed file only if it matches the package hash in `IMAGES.txt`.
+- **Filter unavailable** — Preserve the entire VHDX. Reconnect the matching driver or use [offline recovery](ntfs/README.md#recovery) on a copy with enough space for the restored contents. The recovery command works with the filter unloaded.
+- **Coming from 0.2.x** — Before updating through Scoop, keep your matching legacy executable and use it to export and verify your `.zdrive` data. Version 0.4.1 cannot open those containers. The [0.2.1 source](https://github.com/rainxh11/zstd-drive/tree/v0.2.1) remains available.
 
 ## Build and test
 
@@ -151,6 +156,6 @@ cargo build --manifest-path ntfs\Cargo.toml --release --locked
 .\ntfs\package.ps1
 ~~~
 
-Packaging signs a copy of the filter with a temporary build key and embeds it in the worker. The [Hyper-V harness](ntfs/README.md#automated-hyper-v-run) loads only the guest copy. The older root workspace and virtual-drive packaging scripts remain available for legacy development.
+Packaging signs a copy of the filter with a temporary build key and embeds it in the controller. The [Hyper-V harness](ntfs/README.md#automated-hyper-v-run) loads only the guest copy. The older root workspace and virtual-drive packaging scripts remain available for legacy development.
 
-ZstdDrive is licensed under [GPLv3](LICENSE). The Windows ZIP includes dependency and font notices. The [matching source archive](https://github.com/rainxh11/zstd-drive/releases/download/v0.3.3/ZstdDrive-0.3.3-source.zip) includes the build and test scripts.
+ZstdDrive is licensed under [GPLv3](LICENSE). The Windows ZIP includes dependency and font notices. The [matching source archive](https://github.com/rainxh11/zstd-drive/releases/download/v0.4.1/ZstdDrive-0.4.1-source.zip) includes the build and test scripts.

@@ -32,8 +32,12 @@ function Attach-Disk([bool]$first){
     if((Get-Partition -DriveLetter R).DiskNumber -ne $d.Number -or (Get-Volume -DriveLetter R).FileSystemLabel -ne 'ZD030_TEST'){throw 'Wrong volume'}
 }
 function Status{
-    if($proc.HasExited){throw "Worker exit $($proc.ExitCode) $(Get-Content $stderr -Raw)"}
-    if(Test-Path .\status.json){Get-Content .\status.json -Raw | ConvertFrom-Json}
+    $text=Run-App @('--stats')
+    if($text){
+        $snapshot=$text | ConvertFrom-Json
+        if($script:benchmark){$snapshot.benchmark=$script:benchmark}
+        $snapshot
+    }
 }
 function Wait-For($condition,[int]$limit=25){
     $until=(Get-Date).AddSeconds($limit)
@@ -42,32 +46,32 @@ function Wait-For($condition,[int]$limit=25){
         $s=Status
         if($s -and (& $condition)){return}
     }while((Get-Date) -lt $until)
-    throw "Timeout $condition $($s | ConvertTo-Json -Depth 8 -Compress) $(Get-Content $stderr -Raw)"
+    throw "Timeout $condition $($s | ConvertTo-Json -Depth 8 -Compress)"
 }
-function Start-Worker($id){
-    $script:stderr="$PSScriptRoot\err-$id.txt"
-    if(Test-Path .\status.json){Remove-Item -LiteralPath .\status.json}
-    $script:proc=Start-Process -FilePath $exe -ArgumentList '--serve',"$PSScriptRoot" -WindowStyle Hidden -RedirectStandardError $stderr -PassThru
+function Connect-Filter {
+    $null=Run-App @('--apply',$PSScriptRoot)
     Wait-For {$s.active -eq 1}
+    if(Test-Path -LiteralPath "$PSScriptRoot\status.json"){throw 'Unexpected disk telemetry'}
 }
-function Action($a){
-    [IO.File]::WriteAllText("$PSScriptRoot\request.tmp",$a)
-    Move-Item -LiteralPath .\request.tmp -Destination .\action.json
-}
-function Stop-Worker{
-    if($proc -and !$proc.HasExited){
-        Action '"Stop"'
-        if(!$proc.WaitForExit(30000)){throw 'Worker still running'}
-        if($proc.ExitCode){throw "Worker exit $($proc.ExitCode)"}
-    }
+function Action([string]$a){
+    $response=Run-App @('--command',$PSScriptRoot,('"'+$a.Replace('"','\"')+'"'))
+    if($a -match 'Benchmark'){$script:benchmark=$response|ConvertFrom-Json}
 }
 function Digest($path){(Get-FileHash -LiteralPath $path -Algorithm SHA256).Hash}
 function Tagged($path){([IO.File]::GetAttributes($path) -band [IO.FileAttributes]::ReparsePoint) -ne 0}
 function Run-App([string[]]$Arguments){
-    $output="$PSScriptRoot\stdout.txt"
-    $child=Start-Process -FilePath $exe -ArgumentList $Arguments -WindowStyle Hidden -RedirectStandardOutput $output -RedirectStandardError "$PSScriptRoot\stderr.txt" -PassThru
-    if(!$child.WaitForExit(30000) -or $child.ExitCode){throw "App failed $Arguments $(Get-Content .\stderr.txt -Raw)"}
-    Get-Content $output -Raw
+    $info=[Diagnostics.ProcessStartInfo]::new($exe,($Arguments -join ' '))
+    $info.UseShellExecute=$false
+    $info.CreateNoWindow=$true
+    $info.RedirectStandardOutput=$info.RedirectStandardError=$true
+    $child=[Diagnostics.Process]::Start($info)
+    try {
+        $output=$child.StandardOutput.ReadToEndAsync()
+        $errors=$child.StandardError.ReadToEndAsync()
+        if(!$child.WaitForExit(120000)){throw "Timeout $Arguments"}
+        if($child.ExitCode){throw "App failed $Arguments $($errors.Result)"}
+        $output.Result
+    }finally{$child.Dispose()}
 }
 $shell='HKCU:\Software\Classes\Directory\shell\ZstdDrive030'
 if(Test-Path $shell){throw 'An existing Explorer registration would be overwritten'}
@@ -109,32 +113,103 @@ try{
     $unicode="$dir\sub\$([char]0x8cc7)$([char]0x6599).txt"
     [IO.File]::WriteAllBytes($unicode,$data)
     $originalTime=[IO.File]::GetLastWriteTimeUtc($a)
+    $busy="$dir\sub\busy.dat"
+    [IO.File]::WriteAllBytes($busy,$data)
     [IO.File]::WriteAllText("$PSScriptRoot\settings.json",'{"folders":["R:\\selected"],"threads":4,"exclude":"mp4 jpeg zip"}')
     Step "NTFS ready. Original $sha length $($data.Length)"
-    Start-Worker 1
-    Wait-For {$s.packed -ge 2 -and !$s.task}
+    # A read-only handle prevents compression. Closing it won't generate a
+    # modified-file notification, so only the deferred job can make progress.
+    $held=[IO.File]::Open($busy,'Open','Read','Read')
+    try {
+        Connect-Filter
+        Wait-For {$s.packed -ge 2 -and !$s.task -and $s.deferred -eq 1}
+        $locked=Status
+        Wait-For {$s.retry_attempts -ge 2 -and $s.deferred -eq 1}
+        $blocked=Status
+        if((Tagged $busy) -or $blocked.errors -or $blocked.retry_dropped -or $locked.file_write_bytes -ne $blocked.file_write_bytes){throw 'Busy file caused writes, errors or dropped retries'}
+    } finally { $held.Dispose() }
+    Wait-For {(Tagged $busy) -and $s.deferred -eq 0 -and $s.retry_attempts -gt $blocked.retry_attempts}
+    $unlocked=Status
+    if($unlocked.errors -or $unlocked.scans_finished -ne $locked.scans_finished -or $unlocked.hints -ne $locked.hints -or (Digest $busy) -ne $sha){throw 'Busy file recovery required another scan or notification, or data changed'}
+    Step "Scan retry after unlock. Attempts $($unlocked.retry_attempts), scans $($unlocked.scans_finished), hints $($unlocked.hints), errors $($unlocked.errors)"
+    [IO.File]::Delete($busy)
     if(!(Tagged $a) -or (Tagged "$dir\excluded.MP4") -or (Tagged 'R:\outside.txt') -or (Tagged "$dir\small.txt")){throw 'Initial policy mismatch'}
     if(!(Tagged $unicode) -or (Tagged "$dir\linked.txt") -or (Tagged "$dir\random.bin") -or (Digest "$dir\random.bin") -ne $noiseHash){throw 'Unicode, hardlink or incompressible policy mismatch'}
     if([IO.File]::GetLastWriteTimeUtc($a) -ne $originalTime){throw 'Compression changed last write time'}
     Step "Initial scan $(Status|ConvertTo-Json -Depth 8 -Compress)"
+    $initial=Status
+    if($initial.rejected_files -lt 1){throw 'No measured rejection for the incompressible fixture'}
+    foreach($pass in 1..2){
+        Action '"Scan"'
+        Wait-For {$s.scans_finished -ge ($initial.scans_finished+$pass) -and !$s.task}
+        $again=Status
+        if($again.file_write_bytes -ne $initial.file_write_bytes -or $again.rejected_files -lt ($initial.rejected_files+$pass)){
+            throw "Repeat scan did not reject the candidate without writes $($again|ConvertTo-Json -Compress)"
+        }
+    }
+    if(Get-Item -LiteralPath "$dir\random.bin" -Stream 'ZstdDrive.030' -ErrorAction SilentlyContinue){throw 'Rejected file retained a stream'}
+    Step "Two repeat scans. Rejections $($initial.rejected_files) to $($again.rejected_files). Driver file write bytes $($initial.file_write_bytes) to $($again.file_write_bytes)."
+    $map=[IO.MemoryMappedFiles.MemoryMappedFile]::OpenExisting('Global\ZstdDrive.Stats.03',[IO.MemoryMappedFiles.MemoryMappedFileRights]::Read)
+    try {
+        $page=$map.CreateViewAccessor(0,4096,[IO.MemoryMappedFiles.MemoryMappedFileAccess]::Read)
+        try{
+            $seq=$page.ReadInt64(0)
+            Start-Sleep -Milliseconds 3300
+            $advance=$page.ReadInt64(0)-$seq
+            if($advance -lt 4 -or $advance -gt 10 -or (Test-Path .\status.json)){throw "Unexpected publication cadence or disk status file $advance"}
+            Step "Shared page generation advanced by $advance in 3.3 seconds without a client or disk status"
+        }finally{$page.Dispose()}
+    }finally{$map.Dispose()}
+    # Exercise the old two-minute rescan interval. Track the driver's own
+    # requests separately from Windows metadata and unrelated volume traffic.
+    $idle=Status
+    Step "Beginning idle interval with $($idle.scans_finished) scans and $($idle.file_write_bytes) bytes written"
+    if(Get-Process ZstdDrive -ErrorAction SilentlyContinue){throw 'Application process still resident'}
+    Start-Sleep -Seconds 125
+    $afterIdle=Status
+    if($afterIdle.heartbeat -lt ($idle.heartbeat+120000) -or $afterIdle.scans_finished -ne $idle.scans_finished -or
+       $afterIdle.file_write_bytes -ne $idle.file_write_bytes -or $afterIdle.rejected_files -ne $idle.rejected_files -or
+       (Test-Path .\status.json)){throw "Unexpected idle work $($afterIdle | ConvertTo-Json -Depth 5 -Compress)"}
+    Step "Idle $($afterIdle.heartbeat-$idle.heartbeat) ms. No new scans, driver data writes, or status file"
+    $identical=[IO.File]::Open($a,'Open','ReadWrite','ReadWrite')
+    try {
+        $identical.Position=65532
+        $identical.Write($data,65532,4096)
+        $identical.Flush($true)
+    }finally{$identical.Dispose()}
+    Wait-For {$s.writes -gt $afterIdle.writes}
+    $noop=Status
+    if($noop.file_write_bytes -ne $idle.file_write_bytes -or (Digest $a) -ne $sha){throw 'Identical overwrite changed stored bytes'}
+    Step 'Identical 4 KiB cross-block overwrite issued zero data writes and retained the original digest'
     $after=Run-App @('--inspect',$a) | ConvertFrom-Json
     if(!$after.tagged -or $after.logical -ne $before.logical -or $after.allocated -ge $before.allocated){throw 'No measurable allocation reduction'}
     Step "Allocation before $($before|ConvertTo-Json -Depth 8 -Compress) after $($after|ConvertTo-Json -Depth 8 -Compress)"
     fltmc.exe instances -f ZdFilter
-    [IO.File]::WriteAllBytes($b,$data)
-    Wait-For {$s.packed -ge 3 -and $s.hints -gt 0}
+    # Hold a reader across the initial close notification as well.
+    $baseline=Status
+    $writer=[IO.File]::Open($b,'CreateNew','Write','ReadWrite')
+    try{
+        $writer.Write($data,0,$data.Length)
+        $held=[IO.File]::Open($b,'Open','Read','ReadWrite')
+    }finally{$writer.Dispose()}
+    try{
+        Wait-For {$s.hints -gt $baseline.hints -and $s.deferred -eq 1 -and $s.retry_attempts -gt $baseline.retry_attempts}
+        $blocked=Status
+        if($blocked.errors -or $blocked.file_write_bytes -ne $baseline.file_write_bytes){throw 'Busy close triggered writes or errors'}
+    }finally{$held.Dispose()}
+    Wait-For {$s.packed -gt $baseline.packed -and $s.deferred -eq 0}
+    if((Status).scans_finished -ne $baseline.scans_finished -or (Digest $b) -ne $sha){throw 'Close retry failed'}
+    Step 'Close notification retried after unlock without a rescan'
     if(!(Tagged $b)){throw 'Cleanup did not compress new file'}
     Step 'Live write compressed after close'
-    Stop-Worker
-    $blocked=$false
-    try{$null=[IO.File]::ReadAllBytes($a)}catch [IO.IOException]{$blocked=$true}
-    if(!$blocked -or !(Tagged $a)){throw 'Unavailable worker returned data or lost the tag'}
-    Step 'Worker offline, ordinary read failed closed'
+    if(Get-Process ZstdDrive -ErrorAction SilentlyContinue){throw 'Unexpected resident application process'}
+    if((Digest $a) -ne $sha -or !(Tagged $a)){throw 'Driver-only read failed'}
+    Step 'Tagged access with no application process passed'
     Dismount-DiskImage -ImagePath $image | Out-Null
     $attached=$false
     Attach-Disk $false
     if(!(Tagged $a)){throw 'Missing tag on reattachment'}
-    Start-Worker 2
+    Connect-Filter
     if((Digest $a.ToUpperInvariant()) -ne $sha -or (Digest $b) -ne $sha){throw 'Recall mismatch'}
     if((Digest $unicode) -ne $sha -or [IO.File]::GetLastWriteTimeUtc($a) -ne $originalTime){throw 'Unicode recall or timestamp mismatch'}
     Wait-For {$s.reads -ge 3}
@@ -142,7 +217,7 @@ try{
     Step "Reattach and normal open matched $sha $(Status|ConvertTo-Json -Depth 8 -Compress)"
     . "$PSScriptRoot\guest-cache.ps1"
     # Hold the cached reader open across an unaligned overwrite through a
-    # separate handle, then verify the persisted index after a worker restart.
+    # separate handle, then verify the persisted index after a cache reset.
     $reader=[IO.FileStream]::new($unicode,'Open','Read','ReadWrite',1)
     try{
         $writer=[IO.File]::Open($unicode,'Open','ReadWrite','ReadWrite')
@@ -168,11 +243,11 @@ try{
     [Array]::Copy($data,$expected,131073)
     [Array]::Copy($patch,0,$expected,65533,$patch.Length)
     $expected[327689]=42
-    Stop-Worker
-    Start-Worker 4
-    if((Status).cache.blocks -ne 0){throw "Stale cache after worker restart"}
+    Set-TestLimit 0
+    Set-TestLimit 512
+    if((Status).cache.blocks -ne 0){throw "Stale cache after reset"}
     if([Convert]::ToBase64String([IO.File]::ReadAllBytes($unicode)) -cne [Convert]::ToBase64String($expected)){throw 'Persisted block or zero-gap mismatch'}
-    Step 'Cross-handle invalidation, boundary write, truncation, growth, gap and worker restart passed'
+    Step 'Cross-handle invalidation, boundary write, truncation, growth, gap and cache reset passed'
     [IO.File]::AppendAllText($b,'changed')
     Wait-For {$s.writes -gt 0}
     if(!(Tagged $b)){throw "Append removed tag"}
@@ -187,11 +262,10 @@ try{
     Wait-For {$s.active -eq 0 -and $s.cache.blocks -eq 0}
     if((Tagged $a) -or (Tagged $b) -or (Digest $a) -ne $sha -or [Convert]::ToBase64String([IO.File]::ReadAllBytes($unicode)) -cne [Convert]::ToBase64String($expected)){throw 'Unflag mismatch'}
     Step "Restored $(Status|ConvertTo-Json -Depth 8 -Compress)"
-    Stop-Worker
+    Action '"Stop"'
     [IO.File]::WriteAllText("$PSScriptRoot\settings.json",'{"folders":["R:\\selected"],"threads":2,"exclude":"mp4 jpeg zip"}')
-    Start-Worker 3
-    Wait-For {$s.packed -ge 3 -and !$s.task}
-    Stop-Worker
+    Connect-Filter
+    Wait-For {(Tagged $a) -and (Tagged $b) -and !$s.task}
     fltmc.exe unload ZdFilter
     if($LASTEXITCODE){throw 'Unload before offline recovery failed'}
     $loaded=$false
@@ -201,7 +275,6 @@ try{
     Step 'WORKLOAD PASSED'
 } catch {Step "FAILED $_ $($_.ScriptStackTrace)";throw}
 finally{
-    try{Stop-Worker}catch{Step "Stop failed $_"}
     if($attached){Dismount-DiskImage -ImagePath $image | Out-Null}
     if($loaded){fltmc.exe unload ZdFilter;if($LASTEXITCODE){throw 'Unload failed'}}
     if($created){sc.exe delete ZdFilter;if($LASTEXITCODE){throw 'Delete failed'}}

@@ -1,5 +1,5 @@
 fn main() {
-    // Packaged workers never use a caller-controlled path to load kernel code.
+    // Packaged control commands never use a caller-controlled path to load kernel code.
     let source = std::path::Path::new("../filter/target/release/ZdFilter.signed.sys");
     println!("cargo:rerun-if-changed={}", source.display());
     let out = std::path::PathBuf::from(std::env::var_os("OUT_DIR").unwrap()).join("ZdFilter.sys");

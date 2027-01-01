@@ -1,3 +1,43 @@
+# ZstdDrive 0.4.1 busy-file validation
+
+The [retry tests](filter/src/retry.rs) advanced a simulated clock through 512 consecutive failures. They checked the first 1–2 second delay, each doubling, continued variation at the 30–60 minute cap, and the saturated attempt counter. Other checks covered duplicate notifications, independent paths, policy removal, capacity reserved for new notifications, and distinguishing file contention from deletion and permission failures.
+
+The [isolated VHDX workload](guest-test.ps1) held a read-only handle open across the initial scan and two background retries. The driver compressed the file on retry three after the reader closed. The source digest matched. The driver reported one scan, zero close notifications and zero errors. The retry queue emptied without a GUI process. The one-hour limit was checked with simulated time.
+
+For the second file, a reader remained open after the writer closed. The driver deferred compression and retried successfully after the reader closed. Both files matched their original bytes with no additional scan needed for recovery. Across these cases the filter reported five retry attempts and zero dropped retries. Two manual rescans of an incompressible file left the driver write count unchanged at 45,549 bytes. A separate 125,096 ms idle interval added no scans, driver data writes or status file.
+
+The workload also passed compression and restoration, random I/O, concurrent cache invalidation, VHDX reattachment and offline recovery. The guest stayed on the same boot through driver removal. Both archived images matched the SHA-256 values recorded by the guest harness.
+
+| Release artifact | SHA-256 |
+| --- | --- |
+| 0.4.1 ZIP | 090C94BFDED65C824269C52C02E1CB380146C423D901973CAC4FBC028E71A502 |
+| ZstdDrive.exe | 1EFCA3401393D1EE8E58F6CB20A3E4063D86526136B92AA7F60AEDD9A74ADE07 |
+| Signed ZdFilter.sys | 914957ADE635B1A50C658A4964803C0DEB114F9CAA98C5944672C2129242BB12 |
+
+# ZstdDrive 0.4.0 lab validation
+
+On 1 January 2027 the [Hyper-V workload](guest-test.ps1) ran on a fresh 2 GiB NTFS VHDX in the original Tiny11 guest with its network adapter disconnected. The signed filter and controller were copied into the VM and checked by SHA-256. Results on this fixture do not establish production safety. Historical 0.3.x timings below used a different architecture.
+
+| Check | Observed result |
+| --- | --- |
+| Rejected compression | Two manual rescans rejected the same incompressible file twice. Driver file writes stayed at 30,366 bytes. No compressed stream remained on the rejected file. |
+| Idle beyond the former two-minute interval | 125,123 ms with zero additional scans, rejected candidates or driver data writes. No disk status file appeared. |
+| Shared memory | A read-only mapping observed three complete publications over 3.3 seconds with the controller closed. The dashboard polling check also rejected an incomplete generation. |
+| Identical overwrite | A 4 KiB write spanning two blocks issued zero driver data writes and preserved the SHA-256 digest. |
+| Autonomous access | Files compressed after close. A tagged read matched the source without a resident app. The files survived VHDX reattachment. |
+| Cache and concurrency | 60 overwrite rounds, 32 writes racing three readers, and 6,000 reads across cache resizing passed. Repeated 4 KiB reads took 192.16 µs with caching disabled and 2.24 µs with a warm cache. |
+| Recovery and shutdown | The restore snapshot recorded 13 restores and zero errors. Offline recovery matched the source after filter unload. The guest stayed on the same boot through service removal. |
+
+The write counter measures bytes the driver requests through its NTFS data-write wrapper, including work that never commits. It excludes filesystem metadata, journaling, background system activity and physical SSD write amplification. File data, changed index regions, recovery headers and explicit restores still require writes.
+
+An early candidate failed to create the shared section and the guest crashed during unload. The corrected driver passes the security descriptor in the appropriate object attribute field and preserves the initial kernel thread APC state. The driver below was rebuilt after those fixes.
+
+| Image | SHA-256 |
+| --- | --- |
+| Local lab ZIP | AE54E7F0239393B656CE7447B044ACFFF230B267B6DC842B43B2BAF6AA1ABEE3 |
+| ZstdDrive.exe | 2D48EE2D6A23414AD1A35F6DEB141FAB0C482A55A0A6CC1B0327DA4346F16C64 |
+| Signed ZdFilter.sys | 63AA63311FBE01041DB52673B68A0EFA4ECA7AE4879F78DFB9EF4D6BBF784830 |
+
 # ZstdDrive 0.3.2 validation
 
 The release ZIP passed the [Hyper-V workload](guest-test.ps1) on 31 December 2026. The test used a fresh 2 GiB NTFS VHDX on the original Windows 11 x64 guest, backed by a Samsung 990 PRO 1 TB NVMe SSD. The host never loaded the driver. The guest stayed on the same boot and the harness detached the scratch disk, removed the service and deleted the temporary signing key.

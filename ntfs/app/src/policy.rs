@@ -45,7 +45,7 @@ impl Default for Rule {
         Self::Exclude(defaults())
     }
 }
-fn extensions(list: &str) -> impl Iterator<Item = &str> {
+pub fn extensions(list: &str) -> impl Iterator<Item = &str> {
     list.split(|c: char| c.is_whitespace() || c == ',' || c == ';')
         .filter(|s| !s.is_empty())
         .map(|s| s.trim_start_matches("*.").trim_start_matches('.'))
@@ -57,6 +57,7 @@ impl Rule {
             Self::Include(s) | Self::Exclude(s) => s,
         }
     }
+    #[cfg(test)]
     fn allows(&self, path: &Path) -> bool {
         let ext = path.extension().and_then(|s| s.to_str()).unwrap_or("");
         let found = extensions(self.list()).any(|suffix| suffix.eq_ignore_ascii_case(ext));
@@ -160,7 +161,7 @@ impl Default for Settings {
     }
 }
 impl Settings {
-    pub fn workers(&self) -> usize {
+    pub fn compression_threads(&self) -> usize {
         if self.threads == 0 {
             std::thread::available_parallelism()
                 .map_or(1, usize::from)
@@ -176,6 +177,7 @@ impl Settings {
             0
         }
     }
+    #[cfg(test)]
     pub fn eligible(&self, root: &Path, path: &Path) -> bool {
         self.rules.get(root).unwrap_or(&self.rule).allows(path)
     }

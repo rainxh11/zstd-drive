@@ -1,4 +1,4 @@
-//! The elevated worker installs only the image embedded at build time.
+//! The elevated control command installs only the image embedded at build time.
 //! No caller-supplied image, service name, destination or script is used.
 use anyhow::{Context, Result, bail, ensure};
 use std::{

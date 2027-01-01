@@ -1,6 +1,6 @@
 //! Buffered, queue depth one. Keep setup, packing, and comparisons out of each timer.
-use crate::storage;
-use anyhow::{Context, Result, ensure};
+use crate::port;
+use anyhow::{Result, ensure};
 use serde::{Deserialize, Serialize};
 use std::{
     fs::{self, File, OpenOptions},
@@ -33,8 +33,8 @@ const PAGE: usize = 4096;
 fn measure(
     path: &Path,
     expected: &[u8],
-    nt: &Path,
-    workers: &rayon::ThreadPool,
+    port: &port::Control,
+    threads: usize,
     compressed: bool,
 ) -> Result<Access> {
     let mut input = File::create_new(path)?;
@@ -42,7 +42,7 @@ fn measure(
     input.sync_all()?;
     drop(input);
     let pack = || -> Result<()> {
-        storage::pack(path, nt, workers)?.context("Offset fixture did not compress")?;
+        port.fixture(path, threads)?;
         ensure!(tagged(path)?);
         Ok(())
     };
@@ -148,15 +148,15 @@ fn measure(
 pub fn compare(
     dir: &Path,
     expected: &[u8],
-    nt: &Path,
-    workers: &rayon::ThreadPool,
+    port: &port::Control,
+    threads: usize,
 ) -> Result<[Access; 2]> {
     const N: usize = 5;
     let mut samples: [Vec<Access>; 2] = Default::default();
     for i in 0..N {
         for j in [i % 2, 1 - i % 2] {
             let path = dir.join(format!("offsets-{i}-{j}.bin"));
-            samples[j].push(measure(&path, expected, nt, workers, j != 0)?);
+            samples[j].push(measure(&path, expected, port, threads, j != 0)?);
         }
     }
     Ok(samples.map(|rows| {

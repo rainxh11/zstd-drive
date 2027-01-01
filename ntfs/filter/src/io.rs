@@ -1,5 +1,4 @@
-//! Only handles reissued for our private tag enter this path. No codec,
-//! blocking on user pages, or user pointers cross the Filter Manager port.
+//! Only handles reissued for our private tag enter this path.
 use super::cache::{self, Probe};
 use super::*;
 use core::ptr::{copy_nonoverlapping, read_unaligned};
@@ -16,6 +15,9 @@ const UNSUPPORTED: i32 = 0xc00000bbu32 as i32;
 const STOPPING: usize = 1 << 63;
 
 static OPEN: AtomicUsize = AtomicUsize::new(0);
+unsafe extern "system" {
+    fn KeQueryInterruptTimePrecise(counter: *mut u64) -> u64;
+}
 pub fn begin_unload() -> bool {
     OPEN.compare_exchange(0, STOPPING, Ordering::AcqRel, Ordering::Acquire)
         .is_ok()
@@ -202,7 +204,9 @@ pub unsafe fn open(
 pub unsafe fn hint(name: PFLT_FILE_NAME_INFORMATION) {
     unsafe {
         let s = &(*name).Name;
-        notify(s.Buffer.cast(), s.Length as usize, DIRTY, [0; 32]);
+        if s.Length > 0 && s.Length.is_multiple_of(2) && !s.Buffer.is_null() {
+            jobs::hint(core::slice::from_raw_parts(s.Buffer, s.Length as usize / 2));
+        }
     }
 }
 pub unsafe fn close(objects: PCFLT_RELATED_OBJECTS) -> bool {
@@ -214,117 +218,83 @@ pub unsafe fn close(objects: PCFLT_RELATED_OBJECTS) -> bool {
         if FltGetStreamHandleContext((*objects).Instance, (*objects).FileObject, &mut ctx) < 0 {
             return false;
         }
-        let c = &*ctx.cast::<Handle>();
-        notify(c.name, c.n, CLOSE, c.key.id);
         FltReleaseContext(ctx);
         true
     }
 }
-unsafe fn notify(name: *mut u8, n: usize, op: u32, id: [u8; 32]) {
-    unsafe {
-        if n == 0 || n > MAX_NAME * 2 {
-            return;
-        }
-        if let Ok(pkt) = Pool::new(HEADER + n) {
-            pkt.0.cast::<Request>().write(Request {
-                op,
-                id,
-                namesize: n as u32,
-                ..zeroed()
-            });
-            copy_nonoverlapping(name, pkt.0.add(HEADER), n);
-            let mut time = LARGE_INTEGER { QuadPart: -10_000 };
-            FltSendMessage(
-                FILTER,
-                addr_of_mut!(CLIENT),
-                pkt.0.cast(),
-                (HEADER + n) as u32,
-                null_mut(),
-                null_mut(),
-                &mut time,
-            );
-        }
-    }
-}
-
 struct Reply {
     _memory: Pool,
     payload: *const u8,
     eof: u64,
     len: usize,
 }
-// One IPC request covers up to four consecutive blocks. Return the committed
-// logical EOF and exact byte count, including short reads in the final block.
+struct Operation<'a> {
+    handle: &'a Handle,
+    objects: PCFLT_RELATED_OBJECTS,
+    op: u32,
+    offset: u64,
+    data: &'a mut [u8],
+    result: KResult<(u64, usize)>,
+}
+unsafe extern "C" {
+    fn zd_call(lane: u32, callback: unsafe extern "C" fn(PVOID), ctx: PVOID);
+}
+unsafe extern "C" fn execute(arg: PVOID) {
+    let job = unsafe { &mut *arg.cast::<Operation>() };
+    job.result = (|| {
+        let h = job.handle;
+        let path = unsafe { core::slice::from_raw_parts(h.name.cast::<u16>(), h.n / 2) };
+        let ads = disk::File::open(path, if job.op == READ { 3 } else { 4 })?;
+        if ads.info()?.id != h.key.inode {
+            return Err(FAILED);
+        }
+        let idx = index::Index::load(&ads, h.key.id)?;
+        match job.op {
+            READ => Ok((idx.size, idx.read(&ads, job.offset, job.data)?)),
+            ALLOCATION if job.offset >= idx.size => Ok((idx.size, 0)),
+            WRITE | RESIZE | ALLOCATION => {
+                let before = idx.size;
+                let end = idx.change(&ads, job.offset, (job.op == WRITE).then_some(&*job.data))?;
+                if before != end {
+                    unsafe { set_eof(job.objects, end)? }
+                }
+                Ok((end, job.data.len()))
+            }
+            _ => Err(INVALID),
+        }
+    })();
+}
+// Execute below this filter in a system thread. A file always selects the
+// same lane, serializing its read/modify/publish and append operations.
 unsafe fn exchange(
     c: &Handle,
+    objects: PCFLT_RELATED_OBJECTS,
     op: u32,
     offset: u64,
     buf: *mut u8,
     count: usize,
 ) -> Result<Reply, i32> {
-    unsafe {
-        if WORKER.load(Ordering::Acquire) == 0 {
-            return Err(DISCONNECTED);
-        }
-        let input = HEADER + c.n + if op == WRITE { count } else { 0 };
-        let output = RESPONSE + if op == READ { count } else { 0 };
-        let memory = Pool::new(input + output + 7)?;
-        let msg = memory.0;
-        let reply = msg.add((input + 7) & !7);
-        msg.cast::<Request>().write(Request {
-            op,
-            offset,
-            count: count as u32,
-            id: c.key.id,
-            namesize: c.n as u32,
-            reserved: 0,
-        });
-        copy_nonoverlapping(c.name, msg.add(HEADER), c.n);
-        if op == WRITE {
-            copy_nonoverlapping(buf, msg.add(HEADER + c.n), count)
-        }
-        let mut length = output as u32;
-        let mut timeout = LARGE_INTEGER {
-            QuadPart: -100_000_000,
-        };
-        let status = FltSendMessage(
-            FILTER,
-            addr_of_mut!(CLIENT),
-            msg.cast(),
-            input as u32,
-            reply.cast(),
-            &mut length,
-            &mut timeout,
-        );
-        // A timed-out writer could still publish after this callback returns.
-        // Drop every page and bypass caching until the next configuration.
-        if op != READ && status == 0x102 {
-            cache::shutdown();
-        }
-        if status != 0 || (length as usize) < RESPONSE {
-            return Err(if status < 0 { status } else { FAILED });
-        }
-        let eof = reply.cast::<u64>().read();
-        let n = reply.add(8).cast::<u64>().read() as usize;
-        if eof > LIMIT || n > count {
-            return Err(FAILED);
-        }
-        if op == READ {
-            if length as usize != RESPONSE + n
-                || n != (eof.saturating_sub(offset) as usize).min(count)
-            {
-                return Err(FAILED);
-            }
-        } else if n != count {
-            return Err(FAILED);
-        }
-        Ok(Reply {
-            _memory: memory,
-            payload: reply.add(RESPONSE),
-            eof,
-            len: n,
-        })
+    let memory = Pool::new(count.max(1))?;
+    let data = unsafe { core::slice::from_raw_parts_mut(memory.0, count) };
+    if op == WRITE {
+        unsafe { copy_nonoverlapping(buf, data.as_mut_ptr(), count) }
     }
+    let mut job = Operation {
+        handle: c,
+        objects,
+        op,
+        offset,
+        data,
+        result: Err(FAILED),
+    };
+    unsafe { zd_call(c.key.id[0] as u32, execute, addr_of_mut!(job).cast()) };
+    let (eof, len) = job.result.inspect_err(|e| jobs::error(*e))?;
+    Ok(Reply {
+        payload: memory.0,
+        _memory: memory,
+        eof,
+        len,
+    })
 }
 
 unsafe fn set_eof(o: PCFLT_RELATED_OBJECTS, mut eof: u64) -> Result<(), i32> {
@@ -348,8 +318,7 @@ unsafe fn resize(c: &Handle, o: PCFLT_RELATED_OBJECTS, size: u64, op: u32) -> Re
             return Err(INVALID);
         }
         cache::mutation(&c.key, op, size, 0, || {
-            let response = exchange(c, op, size, null_mut(), 0)?;
-            set_eof(o, response.eof)
+            exchange(c, o, op, size, null_mut(), 0).map(|_| ())
         })
     }
 }
@@ -364,7 +333,7 @@ unsafe fn read(c: &Handle, pos: u64, dst: *mut u8, n: usize) -> Result<usize, i3
             let skip = p as usize % BLOCK;
             match cache::probe(&c.key, p, target, left) {
                 Probe::Bypass => {
-                    let r = exchange(c, READ, p, null_mut(), left)?;
+                    let r = exchange(c, core::ptr::null(), READ, p, null_mut(), left)?;
                     copy_nonoverlapping(r.payload, target, r.len);
                     done += r.len;
                     break;
@@ -377,7 +346,7 @@ unsafe fn read(c: &Handle, pos: u64, dst: *mut u8, n: usize) -> Result<usize, i3
                 }
                 Probe::Miss { token, bytes } => {
                     let start = p - skip as u64;
-                    let r = exchange(c, READ, start, null_mut(), bytes)?;
+                    let r = exchange(c, core::ptr::null(), READ, start, null_mut(), bytes)?;
                     let data = core::slice::from_raw_parts(r.payload, r.len);
                     cache::fill(c.key, start, token, data);
                     let take = left.min(r.len.saturating_sub(skip));
@@ -469,7 +438,7 @@ unsafe fn transfer(
             let take = (n - done).min(MAX_IO);
             if write {
                 let res = cache::mutation(&c.key, WRITE, pos, take, || {
-                    exchange(c, WRITE, pos, ptr.add(done), take)
+                    exchange(c, o, WRITE, pos, ptr.add(done), take)
                 })?;
                 let (end, written) = (res.eof, res.len);
                 pos = if pos == APPEND {
@@ -477,9 +446,6 @@ unsafe fn transfer(
                 } else {
                     pos + written as u64
                 };
-                if pos == end {
-                    set_eof(o, end)?
-                }
                 done += written;
             } else {
                 let got = read(c, pos, ptr.add(done), take)?;
@@ -555,8 +521,18 @@ pub unsafe extern "C" fn dispatch(
                 _ => 1,
             }
         } else if op == IRP_MJ_READ as u8 || op == IRP_MJ_WRITE as u8 {
-            match transfer(c, d, o, op == IRP_MJ_WRITE as u8) {
-                Ok(n) => finish(d, 0, n),
+            let write = op == IRP_MJ_WRITE as u8;
+            let mut counter = 0;
+            let start = KeQueryInterruptTimePrecise(&mut counter);
+            match transfer(c, d, o, write) {
+                Ok(n) => {
+                    cache::record(
+                        write,
+                        n,
+                        KeQueryInterruptTimePrecise(&mut counter).saturating_sub(start),
+                    );
+                    finish(d, 0, n)
+                }
                 Err(e) => finish(d, e, 0),
             }
         } else {

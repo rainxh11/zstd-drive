@@ -1,12 +1,13 @@
 [package]
 name = "zd-filter"
-version = "0.3.3"
+version = "0.4.1"
 edition = "2024"
 publish = false
 
 [workspace]
 
 [dependencies]
+blake3 = { version = "=1.8.9", default-features = false, features = ["pure"] }
 zd-wire = { path="../wire" }
 
 [build-dependencies]

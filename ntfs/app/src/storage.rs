@@ -137,7 +137,7 @@ fn read_tag(f: &File) -> Result<Option<Record>> {
     );
     Ok(Some(Record::parse(&buf[HEADER..n])?))
 }
-fn stream(path: &Path, base: &BY_HANDLE_FILE_INFORMATION, new: bool) -> Result<(File, PathBuf)> {
+fn stream(path: &Path, base: &BY_HANDLE_FILE_INFORMATION) -> Result<(File, PathBuf)> {
     let mut name = path.as_os_str().to_owned();
     name.push(":ZstdDrive.030");
     let path = PathBuf::from(name);
@@ -145,7 +145,6 @@ fn stream(path: &Path, base: &BY_HANDLE_FILE_INFORMATION, new: bool) -> Result<(
         .read(true)
         .write(true)
         .share_mode(0)
-        .create_new(new)
         .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT)
         .open(&path)
         .context("Open ZstdDrive data stream")?;
@@ -214,7 +213,7 @@ pub fn inspect(path: &Path) -> Result<serde_json::Value> {
         None
     };
     let payload = if let Some(r) = record {
-        let (mut ads, _) = stream(path, &base, false)?;
+        let (mut ads, _) = stream(path, &base)?;
         if r.indexed {
             let index = Index::load(&mut ads, r.digest)?;
             ensure!(
@@ -235,62 +234,6 @@ pub fn inspect(path: &Path) -> Result<serde_json::Value> {
     )
 }
 
-pub fn pack(path: &Path, root: &Path, pool: &rayon::ThreadPool) -> Result<Option<Record>> {
-    let mut file = raw(path)?;
-    let base = info(&file)?;
-    let size = file.metadata()?.len();
-    let skip = FILE_ATTRIBUTE_DIRECTORY
-        | FILE_ATTRIBUTE_REPARSE_POINT
-        | FILE_ATTRIBUTE_SPARSE_FILE
-        | FILE_ATTRIBUTE_SYSTEM
-        | FILE_ATTRIBUTE_OFFLINE
-        | FILE_ATTRIBUTE_ENCRYPTED
-        | FILE_ATTRIBUTE_COMPRESSED
-        | FILE_ATTRIBUTE_READONLY;
-    if base.nNumberOfLinks != 1
-        || base.dwFileAttributes & skip != 0
-        || !(64 * 1024..=codec::LIMIT).contains(&size)
-    {
-        return Ok(None);
-    }
-    check_path(&file, root)?;
-    let (mut ads, name) = stream(path, &base, true)?;
-    // Never punch a hole until the verified alternate stream AND its recovery
-    // tag have reached NTFS. Once tagged, any failure leaves both intact.
-    let mut committed = false;
-    let result = (|| -> Result<Option<Record>> {
-        let r = Index::create(&mut file, &mut ads, size, pool)?;
-        if r.stored + 8192 >= size {
-            return Ok(None);
-        }
-        let index = Index::load(&mut ads, r.digest)?;
-        let digest = index.extract(&mut ads, io::sink())?;
-        file.rewind()?;
-        let mut source = blake3::Hasher::new();
-        io::copy(&mut file, &mut source)?;
-        ensure!(
-            &digest == source.finalize().as_bytes(),
-            "Source changed during compression"
-        );
-        ensure!(file.metadata()?.len() == size, "Source size changed");
-        ioctl(&file, FSCTL_SET_REPARSE_POINT, &tag(Some(r)), &mut [])
-            .context("Set recovery tag")?;
-        committed = true;
-        file.sync_all()?;
-        ioctl(&file, FSCTL_SET_SPARSE, &[], &mut []).context("Mark sparse")?;
-        let mut range = [0u8; 16];
-        range[8..].copy_from_slice(&size.to_le_bytes());
-        ioctl(&file, FSCTL_SET_ZERO_DATA, &range, &mut []).context("Deallocate sparse range")?;
-        file.sync_all()?;
-        Ok(Some(r))
-    })();
-    drop(ads);
-    if !committed {
-        let _ = std::fs::remove_file(name);
-    }
-    stamp(&file, &base)?;
-    result
-}
 pub fn restore(path: &Path, root: &Path) -> Result<Option<Record>> {
     let mut file = raw(path)?;
     check_path(&file, root)?;
@@ -305,7 +248,7 @@ pub fn restore(path: &Path, root: &Path) -> Result<Option<Record>> {
         base.nNumberOfLinks == 1 && (r.indexed || file.metadata()?.len() == r.size),
         "Placeholder changed"
     );
-    let (mut ads, name) = stream(path, &base, false)?;
+    let (mut ads, name) = stream(path, &base)?;
     let expected = if r.indexed {
         let index = Index::load(&mut ads, r.digest)?;
         r.size = index.size;
@@ -335,88 +278,6 @@ pub fn restore(path: &Path, root: &Path) -> Result<Option<Record>> {
     std::fs::remove_file(name).context("Retire verified stream")?;
     stamp(&file, &base)?;
     Ok(Some(r))
-}
-// One validated read stream per shard. Keep the ADS handle open with write
-// sharing denied, so the cached table cannot change beneath the decoder.
-// Writes and explicit restores close it before acquiring an exclusive stream.
-struct Reader {
-    path: PathBuf,
-    id: [u8; 32],
-    stream: File,
-    index: Index,
-}
-#[derive(Default)]
-pub struct Slot(Option<Reader>);
-impl Slot {
-    pub fn forget(&mut self, id: [u8; 32]) {
-        if self.0.as_ref().is_some_and(|r| r.id == id) {
-            self.0 = None;
-        }
-    }
-    pub fn transfer(
-        &mut self,
-        path: &Path,
-        root: &Path,
-        req: &zd_wire::Request,
-        bytes: &[u8],
-    ) -> Result<(u64, Vec<u8>)> {
-        let read = req.op == zd_wire::READ;
-        if read
-            && let Some(r) = &mut self.0
-            && r.id == req.id
-            && r.path == path
-        {
-            return Ok((
-                r.index.size,
-                r.index
-                    .read_at(&mut r.stream, req.offset, req.count as usize)?,
-            ));
-        }
-        self.0 = None;
-        let mut name = path.as_os_str().to_owned();
-        name.push(":ZstdDrive.030");
-        let mut f = OpenOptions::new()
-            .read(true)
-            .write(!read)
-            .share_mode(if read {
-                FILE_SHARE_READ | FILE_SHARE_DELETE
-            } else {
-                0
-            })
-            .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT)
-            .open(name)
-            .context("Open block stream")?;
-        check_path(&f, root)?;
-        let idx = Index::load(&mut f, req.id)?;
-        match req.op {
-            zd_wire::READ => {
-                let data = idx.read_at(&mut f, req.offset, req.count as usize)?;
-                let size = idx.size;
-                self.0 = Some(Reader {
-                    path: path.to_owned(),
-                    id: req.id,
-                    stream: f,
-                    index: idx,
-                });
-                Ok((size, data))
-            }
-            zd_wire::WRITE | zd_wire::RESIZE | zd_wire::ALLOCATION => {
-                // Allocation requests may shorten EOF, never extend it.
-                if (req.op == zd_wire::ALLOCATION && req.offset >= idx.size)
-                    || (req.op == zd_wire::RESIZE && req.offset == idx.size)
-                {
-                    return Ok((idx.size, vec![]));
-                }
-                let next = idx.change(
-                    &mut f,
-                    req.offset,
-                    (req.op == zd_wire::WRITE).then_some(bytes),
-                )?;
-                Ok((next.size, vec![]))
-            }
-            _ => anyhow::bail!("Unexpected block operation"),
-        }
-    }
 }
 #[cfg(test)]
 mod tests {

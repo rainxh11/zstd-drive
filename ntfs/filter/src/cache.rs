@@ -1,5 +1,5 @@
 //! Shared paged-pool cache. The push lock protects page ownership, LRU links,
-//! counters and fill tickets. Never hold it across worker IPC or NTFS calls.
+//! counters and fill tickets. Never hold it across NTFS calls.
 use super::*;
 use core::ptr::copy_nonoverlapping;
 use zd_wire::cache::{Directory, Fence, FileKey, Slot};
@@ -13,6 +13,7 @@ static mut STATE: State = State {
     table: Table::empty(),
     fence: Fence::new(),
     stats: unsafe { zeroed() },
+    io: unsafe { zeroed() },
 };
 
 struct Table {
@@ -77,6 +78,19 @@ struct State {
     table: Table,
     fence: Fence,
     stats: CacheStats,
+    io: Counters,
+}
+pub fn record(write: bool, bytes: usize, ticks: u64) {
+    locked(|s| {
+        if write {
+            s.io.writes += 1;
+            s.io.changed += bytes as u64;
+        } else {
+            s.io.reads += 1;
+            s.io.output += bytes as u64;
+            s.io.read_ticks += ticks;
+        }
+    })
 }
 fn locked<R>(f: impl FnOnce(&mut State) -> R) -> R {
     unsafe {
@@ -99,12 +113,13 @@ fn replace(next: Table) {
     drop(old);
 }
 pub fn shutdown() {
-    replace(Table::empty())
+    replace(Table::empty());
+    locked(|s| s.io = Counters::default());
 }
 pub unsafe extern "C" fn detached(_: PCFLT_RELATED_OBJECTS, _: u32) {
     clear();
 }
-fn clear() {
+pub fn clear() {
     // Detach the old page directory under the lock, then release the pages
     // outside it. Never reinstall an old capacity over a concurrent resize.
     let limit = locked(|s| s.table.capacity);
@@ -154,47 +169,22 @@ ret
 "#
 );
 unsafe extern "system" {
-    fn zd_guard_copy(dst: PVOID, src: PVOID, len: usize) -> i32;
+    pub(super) fn zd_guard_copy(dst: PVOID, src: PVOID, len: usize) -> i32;
 }
-pub unsafe extern "C" fn message(
-    _: PVOID,
-    input: PVOID,
-    n: u32,
-    output: PVOID,
-    cap: u32,
-    used: *mut u32,
-) -> i32 {
-    unsafe {
-        *used = 0;
-        if input.is_null()
-            || output.is_null()
-            || n != 8
-            || cap as usize != size_of::<CacheStats>()
-            || KeGetCurrentIrql() != 0
-        {
-            return INVALID;
-        }
-        let mut args = [0u32; 2];
-        let rc = zd_guard_copy(args.as_mut_ptr().cast(), input, 8);
-        if rc != 0 {
-            return rc;
-        }
-        match args[0] {
-            CACHE_CONFIG => match Table::new(args[1]) {
-                Ok(t) => replace(t),
-                Err(e) => return e,
-            },
-            CACHE_QUERY => {}
-            CACHE_CLEAR => clear(),
-            _ => return INVALID,
-        }
-        let mut stats = locked(|s| s.stats);
-        let rc = zd_guard_copy(output, addr_of_mut!(stats).cast(), cap as usize);
-        if rc == 0 {
-            *used = cap;
-        }
-        rc
+pub fn configure(mib: u32) -> Result<(), i32> {
+    if locked(|s| s.stats.limit) != mib as u64 * 16 {
+        replace(Table::new(mib)?);
     }
+    Ok(())
+}
+pub fn update(f: impl FnOnce(&mut Counters)) {
+    locked(|s| f(&mut s.io))
+}
+pub fn snapshot() -> Counters {
+    locked(|s| Counters {
+        cache: s.stats,
+        ..s.io
+    })
 }
 
 pub enum Probe {
@@ -205,7 +195,7 @@ pub enum Probe {
 // dst is a locked system mapping. The caller caps requests at MAX_IO.
 pub unsafe fn probe(key: &FileKey, pos: u64, dst: *mut u8, n: usize) -> Probe {
     locked(|s| {
-        if s.table.capacity == 0 || key.inode == 0 || WORKER.load(Ordering::Acquire) == 0 {
+        if s.table.capacity == 0 || key.inode == 0 {
             s.stats.bypass += 1;
             return Probe::Bypass;
         }

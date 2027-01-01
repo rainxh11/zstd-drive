@@ -188,7 +188,7 @@ impl Directory {
             }
             let start = s.block * BLOCK as u64;
             // A short final page may grow into a hole on a distant write.
-            // For append the true offset is determined by the worker.
+            // For append the serialized update resolves the true offset.
             let affected = if op != WRITE {
                 s.len < BLOCK || start + BLOCK as u64 > offset
             } else {

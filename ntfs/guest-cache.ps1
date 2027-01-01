@@ -122,6 +122,7 @@ function Set-TestPolicy($config){
     $temp="$PSScriptRoot\policy.tmp"
     [IO.File]::WriteAllText($temp,$json)
     [IO.File]::Replace($temp,"$PSScriptRoot\settings.json","$PSScriptRoot\previous.json")
+    $null=Run-App @('--apply',$PSScriptRoot)
 }
 function Set-TestLimit([int]$size){
     $policy.cache_enabled=($size -gt 0)
@@ -134,7 +135,7 @@ function Snapshot{
     $last=(Status).heartbeat
     Wait-For {$s.heartbeat -gt $last}
     $r=Status
-    if($r.errors){throw "Worker reported $($r.last_error)"}
+    if($r.errors){throw "Filter reported $($r.last_error)"}
     $r
 }
 $policy=@{folders=@($dir);threads=4;exclude='mp4 jpeg zip';rules=@{}}
@@ -142,8 +143,8 @@ if((Status).cache.limit_mib -ne 512){throw 'Expected enabled 512 MiB default'}
 $initial=Snapshot
 [CacheTest]::Pages($a,$data,[int[]]@(0,15,31,0,31,15))
 $hit=Snapshot
-if($hit.reads -ne $initial.reads -or $hit.cache.hits -lt $initial.cache.hits+6){throw 'Reopen did not reuse the decoded blocks'}
-Step 'Default 512 MiB. Six reopened reads hit shared driver pages without worker reads.'
+if($hit.cache.misses -ne $initial.cache.misses -or $hit.cache.hits -lt $initial.cache.hits+6){throw 'Reopen did not reuse the decoded blocks'}
+Step 'Default 512 MiB. Six reopened reads hit shared driver pages without stream reads.'
 Set-TestLimit 0
 $beforeOff=Snapshot
 $offTimes=@(1..5 | ForEach-Object {[CacheTest]::Time($a,$data)})
@@ -157,7 +158,7 @@ $evict=Snapshot
 if($evict.cache.blocks -ne 16 -or $evict.cache.evictions -le $afterOff.cache.evictions){throw 'No LRU eviction at 1 MiB'}
 [CacheTest]::Pages($a,$data,[int[]]@(0,1))
 $lru=Snapshot
-if($lru.reads -ne $evict.reads+1 -or $lru.cache.hits -ne $evict.cache.hits+1){throw 'Expected page 0 hit and page 1 miss'}
+if($lru.cache.misses -ne $evict.cache.misses+1 -or $lru.cache.hits -ne $evict.cache.hits+1){throw 'Expected page 0 hit and page 1 miss'}
 Step '1 MiB cap held 16 pages. Hot page survived eviction and the cold page missed.'
 Set-TestLimit 512
 if((Status).cache.blocks -ne 0){throw 'Resize left old pages in cache'}
@@ -166,8 +167,8 @@ $warm=Snapshot
 $onTimes=@(1..5 | ForEach-Object {[CacheTest]::Time($a,$data)})
 $on=($onTimes|Sort-Object)[2]
 $hot=Snapshot
-if($hot.reads -ne $warm.reads -or $hot.cache.hits -lt $warm.cache.hits+5120){throw 'Warm trace unexpectedly fetched data'}
-Step "Repeated 4 KiB reads across 64 blocks. Median of five 1024-read passes. Disabled $off us/op. Enabled $on us/op. Worker requests on warm trace 0."
+if($hot.cache.misses -ne $warm.cache.misses -or $hot.cache.hits -lt $warm.cache.hits+5120){throw 'Warm trace unexpectedly fetched data'}
+Step "Repeated 4 KiB reads across 64 blocks. Median of five 1024-read passes. Disabled $off us/op. Enabled $on us/op. Cache misses on warm trace 0."
 Step "Cache samples $(@{disabled=$offTimes;enabled=$onTimes}|ConvertTo-Json -Compress)"
 $cacheFile="$dir\cache-test.dat"
 $reference=[byte[]]$data.Clone()
@@ -179,7 +180,7 @@ $pre=Snapshot
 $post=Snapshot
 if(!(Tagged $cacheFile) -or $post.cache.invalidations -le $pre.cache.invalidations){throw 'No invalidations on writes'}
 [CacheTest]::Pages($a,$data,[int[]]@(2,3,4))
-if((Snapshot).reads -ne $post.reads){throw 'Unrelated file was invalidated'}
+if((Snapshot).cache.misses -ne $post.cache.misses){throw 'Unrelated file was invalidated'}
 Step '60 overwrite rounds passed on old and fresh handles, including complete pages, one byte and multi-packet patches. Unrelated file stayed hot.'
 $verified=[CacheTest]::Race($cacheFile,$reference)
 Step "32 writes raced three open readers. $verified reads between writes matched the committed generation."
@@ -242,7 +243,7 @@ Set-TestPolicy $policy
 Wait-For {(Tagged "$second\inherited.log") -and !$s.task}
 [IO.File]::WriteAllBytes("$second\inherited.mp4",$data)
 Action '"Scan"'
-Wait-For {!(Test-Path .\action.json) -and !$s.task}
+Wait-For {!$s.task}
 $null=Snapshot
 if(Tagged "$second\inherited.mp4"){throw 'Folder did not return to the global compress-only rule'}
 Action '{"Restore":"R:\\second"}'

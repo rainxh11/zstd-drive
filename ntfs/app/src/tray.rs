@@ -1,4 +1,4 @@
-//! Windows notification icon for the interactive dashboard. CLI and worker
+//! Windows notification icon for the interactive dashboard. CLI and control
 //! invocations never create a window or participate in activation.
 #[path = "tray_menu.rs"]
 mod popup;
@@ -138,7 +138,7 @@ impl Summary {
     fn new(online: bool, s: &Stats, rates: [f64; 2]) -> Self {
         if !online {
             return Self {
-                status: "Worker offline".into(),
+                status: "Filter offline".into(),
                 throughput: String::new(),
                 cache: String::new(),
                 can_scan: false,
@@ -479,7 +479,7 @@ impl Drop for Tray {
 mod tests {
     use super::*;
     #[test]
-    fn tooltip_and_scan_follow_worker() {
+    fn tooltip_and_scan_follow_filter() {
         let mut stats = Stats {
             active: 1,
             ..Default::default()
@@ -500,7 +500,7 @@ mod tests {
         assert!(busy.status.contains("Restoring files · 1 error"));
         let offline = Summary::new(false, &stats, rates);
         assert!(!offline.can_scan);
-        assert_eq!(offline.tooltip(), "ZstdDrive · Worker offline");
+        assert_eq!(offline.tooltip(), "ZstdDrive · Filter offline");
     }
 
     #[test]

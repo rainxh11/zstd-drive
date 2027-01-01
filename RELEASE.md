@@ -1,6 +1,12 @@
-# ZstdDrive 0.3.3 · Windows x64 NTFS folder compression
+# ZstdDrive 0.4.1 · Windows x64 NTFS folder compression
 
-The [0.3.3 release](https://github.com/rainxh11/zstd-drive/releases/tag/v0.3.3) ships the desktop app, worker and bundled test-signed Rust minifilter for an isolated test VM. Read the [installation and recovery instructions](ntfs/START-HERE.md) and [Hyper-V results](ntfs/VALIDATION.md). Existing virtual drives require the earlier tools.
+The [0.4.1 release](https://github.com/rainxh11/zstd-drive/releases/tag/v0.4.1) includes the desktop controller and matching test-signed Rust minifilter. Use disposable data in an isolated test VM. Read the [upgrade and recovery instructions](ntfs/START-HERE.md) before replacing any driver.
+
+- The minifilter scans folders, compresses blocks and services indexed reads and writes without a resident application.
+- Incompressible files are rejected before a stream is created. Identical overwrites skip publication. Statistics use shared memory.
+- Busy files retry individually with jittered exponential backoff up to an hour. Overview reports pending files, attempts and dropped retries.
+
+The [Hyper-V workload](ntfs/VALIDATION.md) verified retry after unlock, idle writes, cache invalidation, restoration and recovery with the driver unloaded.
 
 ## Legacy ZDrive v2 storage · 0.2.1
 
